@@ -75,6 +75,9 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
         return Ok(1);
     };
     let cmd_args = &rest[1..];
+    if cmd == "install-skill" {
+        return cmd_install_skill(cmd_args);
+    }
     if REMOTE_CMDS.contains(&cmd.as_str()) {
         return remote::run(cmd, cmd_args);
     }
@@ -87,6 +90,75 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
     )))
 }
 
+const QEL_SKILL_MD: &str = include_str!("../../skills/qel/SKILL.md");
+
+const DEFAULT_SKILL_DIRS: &[&str] = &[
+    ".agents/skills",
+    ".claude/skills",
+    ".codex/skills",
+    ".gemini/config/skills",
+    ".config/opencode/skills",
+];
+
+fn cmd_install_skill(args: &[String]) -> Result<i32> {
+    let mut custom_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut install_all = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => install_all = true,
+            "--dir" => {
+                i += 1;
+                let dir = args
+                    .get(i)
+                    .ok_or_else(|| GitError::InvalidInput("missing path after --dir".into()))?;
+                custom_dirs.push(std::path::PathBuf::from(dir));
+            }
+            s if s.starts_with("--dir=") => {
+                custom_dirs.push(std::path::PathBuf::from(&s["--dir=".len()..]));
+            }
+            "--help" | "-h" => {
+                println!("usage: qel install-skill [--all] [--dir <skills-dir>...]");
+                return Ok(0);
+            }
+            other => {
+                return Err(GitError::InvalidInput(format!(
+                    "unknown option '{}' for install-skill",
+                    other
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let targets: Vec<std::path::PathBuf> = if !custom_dirs.is_empty() {
+        custom_dirs
+    } else {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| GitError::InvalidInput("cannot determine home directory".into()))?;
+        let mut found: Vec<std::path::PathBuf> = DEFAULT_SKILL_DIRS
+            .iter()
+            .map(|rel| home.join(rel))
+            .filter(|p| install_all || p.is_dir())
+            .collect();
+        if found.is_empty() {
+            found.push(home.join(DEFAULT_SKILL_DIRS[0]));
+        }
+        found
+    };
+
+    for root in targets {
+        let dest_dir = root.join("qel");
+        std::fs::create_dir_all(&dest_dir)?;
+        let dest_file = dest_dir.join("SKILL.md");
+        std::fs::write(&dest_file, QEL_SKILL_MD)?;
+        println!("Installed skill: {}", dest_file.display());
+    }
+    Ok(0)
+}
+
 fn print_usage() {
     let cmds: Vec<&str> = LOCAL_CMDS
         .iter()
@@ -94,7 +166,7 @@ fn print_usage() {
         .copied()
         .collect();
     println!("usage: qel [-C <path>] <command> [<args>]\n");
-    println!("commands: {}", cmds.join(" "));
+    println!("commands: {} install-skill", cmds.join(" "));
 }
 
 pub fn get_repo() -> Result<Repo> {

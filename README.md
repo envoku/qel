@@ -32,6 +32,13 @@ verifies its SHA-256 checksum, installs `qel` to `~/.local/bin` (override with
 `QEL_INSTALL_DIR`), and installs the `qel` agent skill (`skills/qel/SKILL.md`)
 into any detected agent skills directory (`~/.agents/skills`, `~/.claude/skills`,
 `~/.codex/skills`, `~/.gemini/config/skills`). Pass `--no-skill` to skip the skill.
+You can also install or refresh the built-in skill offline at any time with:
+
+```sh
+qel install-skill            # auto-detect existing agent skill dirs
+qel install-skill --all      # install into all known agent skill dirs
+qel install-skill --dir DIR  # install into a custom skills root
+```
 
 ## Building
 
