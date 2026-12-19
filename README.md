@@ -142,10 +142,6 @@ Validated against Git 2.43.0:
 
 ## Known limitations
 
-- `qel fetch --unshallow` as a *client* has a traversal bug (it may
-  report "Failed to traverse parents" after receiving the full pack);
-  fetching again or cloning fresh works around it. Serving
-  `--unshallow`/`--deepen` to git clients is fully verified.
 - Protocol v2 covers `ls-refs`/`fetch`/`object-info`; `deepen-since`,
   `deepen-not`, `filter` (partial clone), `server-option` args and push-over-v2
   are not implemented (receive-pack stays v0, matching git).
@@ -156,8 +152,9 @@ Validated against Git 2.43.0:
   `sync`, `summary`, `absorbgitdirs` and recursive update are not implemented.
 - `bisect` covers start/good/bad/skip/reset/log/replay; `bisect run` and
   `bisect visualize` are not implemented.
-- `gc` repacks and prunes, but has no `--aggressive` delta window tuning or
-  cruft-pack handling; objects are always packed uncompressed.
+- `gc` repacks (reusing existing pack entries and deltifying loose objects)
+  and prunes, but has no `--aggressive` delta window tuning or cruft-pack
+  handling.
 - `show`/`for-each-ref` output formatting differs slightly from git in places;
   plumbing output is designed to match where it matters.
 

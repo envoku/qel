@@ -538,21 +538,33 @@ fn fetch_remote(
         // current boundary — the server handles that via our shallow set.
         let mut haves = repo.all_ref_oids()?;
         let our_shallow: Vec<Oid> = repo.shallow_set().iter().copied().collect();
-        // deepen requests include the shallow boundary in wants so the
-        // server knows which commits to deepen below
+        // --unshallow requests complete history via INFINITE_DEPTH (2147483647)
+        // so both v0 and v2 servers unshallow the boundary and send missing
+        // ancestors instead of treating our shallow boundary as complete.
+        let effective_depth = if unshallow {
+            Some(i32::MAX as u32)
+        } else {
+            depth
+        };
         let mut want_vec: Vec<Oid> = wants.iter().copied().collect();
-        if depth.is_some() {
+        if effective_depth.is_some() {
             want_vec.extend(our_shallow.iter().copied());
         }
-        haves.extend(our_shallow.iter().copied());
+        want_vec.sort();
+        want_vec.dedup();
+        if unshallow {
+            haves.retain(|o| !our_shallow.contains(o));
+        } else {
+            haves.extend(our_shallow.iter().copied());
+        }
         let mut req = protocol::FetchRequest::new(want_vec, haves);
-        req.deepen = depth;
+        req.deepen = effective_depth;
         req.shallow = our_shallow.clone();
         let res = session.fetch(&req, quiet)?;
         session.finish().ok();
         protocol::store_received_pack(repo, &res.pack, quiet)?;
         // maintain .git/shallow
-        if depth.is_some() || !res.unshallow.is_empty() || !res.shallow.is_empty() {
+        if effective_depth.is_some() || !res.unshallow.is_empty() || !res.shallow.is_empty() {
             let mut set: HashSet<Oid> = our_shallow.iter().copied().collect();
             for o in &res.unshallow {
                 set.remove(o);

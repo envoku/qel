@@ -1314,7 +1314,7 @@ fn deepen_depth(
     }
     // boundary commits sit at level depth-1; the new absolute depth is
     // (level of old boundary + 1) + deepen
-    Ok(d + deepen)
+    Ok(d.saturating_add(deepen))
 }
 
 /// Objects for a depth-limited pack: closure of wants truncated at `depth`.

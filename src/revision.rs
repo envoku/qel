@@ -38,9 +38,10 @@ pub fn rev_parse(repo: &Repo, spec: &str) -> Result<Oid> {
 }
 
 enum Op {
-    Parent(usize),       // ^N
-    Ancestor(usize),     // ~N
+    Parent(usize),         // ^N
+    Ancestor(usize),       // ~N
     Peel(Option<ObjType>), // ^{type} or ^{}
+    Search(String),        // ^{/pattern}
 }
 
 fn split_ops(spec: &str) -> (usize, Vec<Op>) {
@@ -63,10 +64,11 @@ fn split_ops(spec: &str) -> (usize, Vec<Op>) {
                     let inner = &spec[i + 2..i + end];
                     let op = if inner.is_empty() {
                         Op::Peel(None)
+                    } else if let Some(pat) = inner.strip_prefix('/') {
+                        Op::Search(pat.to_string())
                     } else if let Ok(ty) = ObjType::from_name(inner) {
                         Op::Peel(Some(ty))
                     } else {
-                        // ^{/regex} unsupported -> treat as peel-none
                         Op::Peel(None)
                     };
                     ops.push(op);
@@ -160,7 +162,36 @@ fn apply_op(repo: &Repo, oid: &Oid, op: &Op) -> Result<Oid> {
                 }
             }
         },
+        Op::Search(pattern) => search_commit_message(repo, oid, pattern),
     }
+}
+
+/// Walk reachable commits from `start` in commit-date order and return the
+/// first whose message matches `pattern` (supports Git's `!/` negation and
+/// simple substring match).
+fn search_commit_message(repo: &Repo, start: &Oid, pattern: &str) -> Result<Oid> {
+    let tip = tree::peel_to_commit(repo, start)?;
+    let (negate, pat) = if let Some(rest) = pattern.strip_prefix('!') {
+        if let Some(rest) = rest.strip_prefix('-') {
+            (true, rest)
+        } else {
+            (false, rest)
+        }
+    } else {
+        (false, pattern)
+    };
+    let commits = revwalk::rev_list(repo, &[tip])?;
+    for oid in commits {
+        let c = revwalk::load_commit(repo, &oid)?;
+        let matched = c.message.contains(pat);
+        if matched != negate {
+            return Ok(oid);
+        }
+    }
+    Err(GitError::InvalidInput(format!(
+        "No commit message matches '{}'",
+        pattern
+    )))
 }
 
 fn resolve_base(repo: &Repo, base: &str) -> Result<Oid> {

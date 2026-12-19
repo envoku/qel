@@ -1678,6 +1678,54 @@ fn emit_diff_block(
 
 /// git's refname:short — strip the standard prefix (ambiguity check
 /// simplified: standard prefixes map to standard short forms).
+/// Format upstream tracking status (`[ahead A, behind B]` or `<>/`>`/`<`/`=`).
+fn format_upstream_track(
+    repo: &Repo,
+    local: &Oid,
+    upstream: &Oid,
+    short: bool,
+    nobracket: bool,
+) -> String {
+    let local_commit = match tree::peel_to_commit(repo, local) {
+        Ok(o) => o,
+        Err(_) => return String::new(),
+    };
+    let up_commit = match tree::peel_to_commit(repo, upstream) {
+        Ok(o) => o,
+        Err(_) => return String::new(),
+    };
+    if local_commit == up_commit {
+        return if short { "=".to_string() } else { String::new() };
+    }
+    let local_set = revwalk::reachable_set(repo, &local_commit).unwrap_or_default();
+    let up_set = revwalk::reachable_set(repo, &up_commit).unwrap_or_default();
+    let ahead = local_set.iter().filter(|o| !up_set.contains(*o)).count();
+    let behind = up_set.iter().filter(|o| !local_set.contains(*o)).count();
+    if short {
+        match (ahead > 0, behind > 0) {
+            (true, true) => "<>".to_string(),
+            (true, false) => ">".to_string(),
+            (false, true) => "<".to_string(),
+            (false, false) => "=".to_string(),
+        }
+    } else {
+        let mut parts = Vec::new();
+        if ahead > 0 {
+            parts.push(format!("ahead {}", ahead));
+        }
+        if behind > 0 {
+            parts.push(format!("behind {}", behind));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else if nobracket {
+            parts.join(", ")
+        } else {
+            format!("[{}]", parts.join(", "))
+        }
+    }
+}
+
 fn shorten_ref(repo: &Repo, name: &str) -> String {
     let _ = repo;
     if name == "HEAD" {
@@ -3605,21 +3653,83 @@ fn ref_atom(
                     .config_get(&format!("remote.{}.fetch", remote))
                     .map(|v| !v.is_empty())
                     .unwrap_or(false);
-            let up = if remote_ok
-                && !up.is_empty()
-                && matches!(repo.resolve_ref(&up), Ok(Some(_)))
-            {
-                up
+            let up_resolved = if remote_ok && !up.is_empty() {
+                repo.resolve_ref(&up).ok().flatten()
+            } else {
+                None
+            };
+            if mods.starts_with("trackshort") || mods.starts_with("track") {
+                let is_short = mods.starts_with("trackshort");
+                let nobracket = mods.contains("nobracket");
+                if up.is_empty() || !remote_ok {
+                    String::new()
+                } else {
+                    match up_resolved {
+                        None => {
+                            if is_short {
+                                String::new()
+                            } else if nobracket {
+                                "gone".to_string()
+                            } else {
+                                "[gone]".to_string()
+                            }
+                        }
+                        Some(up_oid) => {
+                            format_upstream_track(repo, &oid, &up_oid, is_short, nobracket)
+                        }
+                    }
+                }
+            } else {
+                let up = if up_resolved.is_some() {
+                    up
+                } else {
+                    String::new()
+                };
+                if mods.starts_with("short") {
+                    shorten_ref(repo, &up)
+                } else {
+                    up
+                }
+            }
+        }
+        "track" | "trackshort" => {
+            let is_short = atom == "trackshort";
+            let nobracket = mods.contains("nobracket");
+            let short = shorten_ref(&repo, name);
+            let short = short.strip_prefix("refs/heads/").unwrap_or(&short);
+            let remote = repo
+                .config_get(&format!("branch.{}.remote", short))
+                .unwrap_or_default();
+            let merge = repo
+                .config_get(&format!("branch.{}.merge", short))
+                .unwrap_or_default();
+            let up = if remote == "." {
+                merge
+            } else if !remote.is_empty() && !merge.is_empty() {
+                let bn = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
+                format!("refs/remotes/{}/{}", remote, bn)
             } else {
                 String::new()
             };
-            if mods.starts_with("short") {
-                shorten_ref(repo, &up)
+            if up.is_empty() {
+                String::new()
             } else {
-                up
+                match repo.resolve_ref(&up).ok().flatten() {
+                    None => {
+                        if is_short {
+                            String::new()
+                        } else if nobracket {
+                            "gone".to_string()
+                        } else {
+                            "[gone]".to_string()
+                        }
+                    }
+                    Some(up_oid) => {
+                        format_upstream_track(repo, &oid, &up_oid, is_short, nobracket)
+                    }
+                }
             }
         }
-        "track" | "trackshort" => String::new(), // ahead/behind — unsupported
         "subject" => match typ {
             ObjType::Commit => crate::revwalk::load_commit(repo, &oid)
                 .map(|c| c.summary())
