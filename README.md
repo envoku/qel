@@ -21,6 +21,18 @@ qel interoperates with real Git in both directions:
 - Real `git` reads qel's indexes, packs, reflogs, stashes, and tags, and
   `git am` accepts `qel format-patch` output.
 
+## Quick install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/envoku/qel/main/install.sh | sh
+```
+
+Downloads the prebuilt release binary for Linux or macOS (`x86_64`/`aarch64`),
+verifies its SHA-256 checksum, installs `qel` to `~/.local/bin` (override with
+`QEL_INSTALL_DIR`), and installs the `qel` agent skill (`skills/qel/SKILL.md`)
+into any detected agent skills directory (`~/.agents/skills`, `~/.claude/skills`,
+`~/.codex/skills`, `~/.gemini/config/skills`). Pass `--no-skill` to skip the skill.
+
 ## Building
 
 ```sh
