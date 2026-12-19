@@ -456,20 +456,23 @@ async fn ssh_authenticate<H: russh::client::Handler>(
     session: &mut russh::client::Handle<H>,
     user: &str,
 ) -> Result<()> {
-    use russh::keys::agent::client::AgentClient;
-    use russh::keys::agent::AgentIdentity;
-    if let Ok(mut agent) = AgentClient::connect_env().await {
-        if let Ok(ids) = agent.request_identities().await {
-            for id in ids {
-                // certificate identities need cert auth — pubkey only here
-                if let AgentIdentity::PublicKey { key, .. } = &id {
-                    let pk = key.clone();
-                    if let Ok(res) = session
-                        .authenticate_publickey_with(user, pk, None, &mut agent)
-                        .await
-                    {
-                        if res.success() {
-                            return Ok(());
+    #[cfg(unix)]
+    {
+        use russh::keys::agent::client::AgentClient;
+        use russh::keys::agent::AgentIdentity;
+        if let Ok(mut agent) = AgentClient::connect_env().await {
+            if let Ok(ids) = agent.request_identities().await {
+                for id in ids {
+                    // certificate identities need cert auth — pubkey only here
+                    if let AgentIdentity::PublicKey { key, .. } = &id {
+                        let pk = key.clone();
+                        if let Ok(res) = session
+                            .authenticate_publickey_with(user, pk, None, &mut agent)
+                            .await
+                        {
+                            if res.success() {
+                                return Ok(());
+                            }
                         }
                     }
                 }

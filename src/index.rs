@@ -330,3 +330,57 @@ pub fn stat_matches(e: &IndexEntry, meta: &std::fs::Metadata) -> bool {
         && e.uid == meta.uid()
         && e.gid == meta.gid()
 }
+
+/// Build an index entry from filesystem metadata (non-Unix platforms).
+#[cfg(not(unix))]
+pub fn entry_from_stat(meta: &std::fs::Metadata, oid: Oid, path: &str) -> IndexEntry {
+    let mode = if meta.file_type().is_symlink() {
+        0o120000
+    } else if crate::util::is_executable(meta) {
+        0o100755
+    } else {
+        0o100644
+    };
+    let (mtime_s, mtime_n) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as u32, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let (ctime_s, ctime_n) = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as u32, d.subsec_nanos()))
+        .unwrap_or((mtime_s, mtime_n));
+    IndexEntry {
+        ctime_s,
+        ctime_n,
+        mtime_s,
+        mtime_n,
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        size: meta.len() as u32,
+        oid,
+        assume_valid: false,
+        stage: 0,
+        skip_worktree: false,
+        intent_to_add: false,
+        path: path.to_string(),
+    }
+}
+
+/// Check whether a file's stat matches the index entry (non-Unix platforms).
+#[cfg(not(unix))]
+pub fn stat_matches(e: &IndexEntry, meta: &std::fs::Metadata) -> bool {
+    let (mtime_s, mtime_n) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as u32, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    e.mtime_s == mtime_s && e.mtime_n == mtime_n && e.size == meta.len() as u32
+}
