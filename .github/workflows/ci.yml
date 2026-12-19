@@ -50,5 +50,5 @@ jobs:
           git checkout -q a.txt
           git rev-parse HEAD | git pack-objects --stdout > /tmp/g.pack
           mkdir -p /tmp/rd && cd /tmp/rd && $QEL init -q .
-          $QEL index-pack /tmp/g.pack
+          $QEL index-pack --stdin < /tmp/g.pack
           git verify-pack .git/objects/pack/pack-*.idx
