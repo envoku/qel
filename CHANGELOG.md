@@ -5,6 +5,24 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Added
+
+- Built-in `qel install-skill` subcommand (`--all`, `--dir <path>`) embedding
+  `skills/qel/SKILL.md` for offline installation into agent skill directories.
+- One-line installer script `install.sh` for Linux/macOS (`x86_64`/`aarch64`)
+  with SHA-256 verification and automatic skill installation.
+
+### Fixed
+
+- Client `fetch --unshallow` now sends `INFINITE_DEPTH` (2147483647), includes
+  shallow boundaries in `wants`, and excludes them from `haves`.
+- `for-each-ref` implements `%(upstream:track)` and `%(upstream:trackshort)`.
+- Revision parsing supports `^{/pattern}` (and `^{/!-pattern}`) message search.
+- Windows build compatibility: non-Unix `entry_from_stat`/`stat_matches` and
+  `#[cfg(unix)]` guard around `AgentClient::connect_env()`.
+
 ### Transports
 
 - **Native SSH transport**: `ssh://` and scp-like URLs now use an

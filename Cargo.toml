@@ -1,6 +1,6 @@
 [package]
 name = "qel"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A complete Git implementation in Rust — all Git semantics in-tree, primitives (zlib, SHA-1, CRC32) from crates"
 license = "MIT OR Apache-2.0"
