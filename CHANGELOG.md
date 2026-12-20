@@ -5,6 +5,15 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- SHA-256 repository and object format support for local operations:
+  `qel init --object-format=sha256`, automatic `extensions.objectformat`
+  detection, variable-length `Oid` (20 or 32 bytes), and SHA-256 tree,
+  index, and pack/idx v2 handling.
+
 ## [0.3.2] - 2026-12-20
 
 ### Added
