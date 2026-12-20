@@ -5,6 +5,17 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+
+- Protocol v2 `filter` advertisement and server-side filtering for
+  `blob:none` and `blob:limit=<N>` (with `k`/`m`/`g` suffixes).
+- `rebase --rebase-merges` (`-r`) with `label`/`reset`/`merge` todo actions
+  preserving merge topology.
+- `gc --cruft` packing unreachable loose objects into a cruft pack with an
+  `MTME` v1 `.mtimes` sidecar file.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
