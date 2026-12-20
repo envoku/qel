@@ -5,6 +5,25 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- `bisect run <cmd>` (exit codes `0`=good, `125`=skip, `1..=127`=bad,
+  `>=128`=abort) and CLI `bisect visualize`/`view`.
+- `submodule deinit`, `foreach` (with `--recursive`), `sync` (with
+  `--recursive`), `summary`, `absorbgitdirs`, and `update --recursive`.
+- Interactive `rebase -i` todo editing (`GIT_SEQUENCE_EDITOR`/`EDITOR`) with
+  `pick`/`reword`/`edit`/`squash`/`fixup`/`drop`/`exec` actions.
+- `gc --aggressive` forcing full fresh deltification via `Odb::store_pack_fresh`.
+- Protocol v2 `fetch` support for `deepen-since`, `deepen-not`, and accepting
+  `server-option`.
+
+### Fixed
+
+- `bisect_next` now excludes already-marked bad commits and picks the oldest
+  marked bad commit when reporting the first bad commit.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added
