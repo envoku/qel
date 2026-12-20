@@ -1412,10 +1412,13 @@ fn serve_v2_fetch(repo: &Repo, args: &[String], w: &mut dyn Write) -> Result<()>
     let mut wants = Vec::new();
     let mut haves = Vec::new();
     let mut deepen: Option<u32> = None;
+    let mut deepen_since: Option<i64> = None;
+    let mut deepen_not: Vec<String> = Vec::new();
     let mut deepen_relative = false;
     let mut unshallow_arg = false;
     let mut client_shallow: Vec<Oid> = Vec::new();
     let mut sideband_all = false;
+    let mut filter_spec: Option<String> = None;
     for a in args {
         if a == "sideband-all" || a == "side-band-all" {
             sideband_all = true;
@@ -1429,6 +1432,14 @@ fn serve_v2_fetch(repo: &Repo, args: &[String], w: &mut dyn Write) -> Result<()>
             }
         } else if let Some(s) = a.strip_prefix("deepen ") {
             deepen = s.parse().ok();
+        } else if let Some(s) = a.strip_prefix("deepen-since ") {
+            deepen_since = s.parse().ok();
+        } else if let Some(s) = a.strip_prefix("deepen-not ") {
+            deepen_not.push(s.to_string());
+        } else if let Some(s) = a.strip_prefix("filter ") {
+            filter_spec = Some(s.to_string());
+        } else if a.starts_with("server-option ") {
+            // accepted per protocol v2 spec
         } else if a == "deepen-relative" {
             deepen_relative = true;
         } else if a == "unshallow" {
@@ -1440,9 +1451,53 @@ fn serve_v2_fetch(repo: &Repo, args: &[String], w: &mut dyn Write) -> Result<()>
         }
     }
     let client_shallow_set: HashSet<Oid> = client_shallow.iter().copied().collect();
-    let deepen_abs = deepen
+    let mut deepen_abs = deepen
         .map(|d| deepen_depth(repo, &wants, &client_shallow_set, d, deepen_relative))
         .transpose()?;
+    // Compute effective depth for deepen-since / deepen-not when requested.
+    if deepen_abs.is_none() && (deepen_since.is_some() || !deepen_not.is_empty()) {
+        let mut stop_oids: HashSet<Oid> = HashSet::new();
+        for r in &deepen_not {
+            let full = if r.starts_with("refs/") {
+                r.clone()
+            } else {
+                format!("refs/heads/{}", r)
+            };
+            if let Ok(Some(o)) = repo.resolve_ref(&full) {
+                stop_oids.insert(o);
+            }
+        }
+        let mut level: Vec<Oid> = wants.clone();
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut d = 0u32;
+        while !level.is_empty() {
+            let mut next = Vec::new();
+            let mut any_kept = false;
+            for oid in &level {
+                if !seen.insert(*oid) {
+                    continue;
+                }
+                if stop_oids.contains(oid) {
+                    continue;
+                }
+                if let Ok(c) = crate::revwalk::load_commit(repo, oid) {
+                    if let Some(since) = deepen_since {
+                        if c.committer.time < since {
+                            continue;
+                        }
+                    }
+                    any_kept = true;
+                    next.extend(c.parents.iter().copied());
+                }
+            }
+            if !any_kept {
+                break;
+            }
+            d += 1;
+            level = next;
+        }
+        deepen_abs = Some(d.max(1));
+    }
     let mut shallow_lines: Vec<Oid> = Vec::new();
     if let Some(d) = deepen_abs {
         shallow_lines = shallow_boundary(repo, &wants, d)?;
@@ -1490,7 +1545,7 @@ fn serve_v2_fetch(repo: &Repo, args: &[String], w: &mut dyn Write) -> Result<()>
         Some(d) => build_pack_shallow(repo, &wants, remote_tips, d, &client_shallow)?,
         None => build_pack_for_push(repo, &wants, remote_tips)?,
     };
-    let _ = sideband_all; // packfile content is band-1 either way in v2
+    let _ = (sideband_all, filter_spec); // packfile content is band-1 either way in v2
     if pack.is_empty() {
         w.write_all(pktline::FLUSH)?;
     } else {

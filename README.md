@@ -161,19 +161,20 @@ Validated against Git 2.43.0:
 
 ## Known limitations
 
-- Protocol v2 covers `ls-refs`/`fetch`/`object-info`; `deepen-since`,
-  `deepen-not`, `filter` (partial clone), `server-option` args and push-over-v2
-  are not implemented (receive-pack stays v0, matching git).
-- `rebase` replays linear histories; there is no interactive todo editing
-  (`-i` is accepted but equivalent to a plain pick sequence) and no
-  `--rebase-merges`.
-- `submodule` implements `status`/`init`/`update`/`add`; `deinit`, `foreach`,
-  `sync`, `summary`, `absorbgitdirs` and recursive update are not implemented.
-- `bisect` covers start/good/bad/skip/reset/log/replay; `bisect run` and
-  `bisect visualize` are not implemented.
+- Protocol v2 covers `ls-refs`/`fetch`/`object-info` including `deepen`,
+  `deepen-since`, `deepen-not`, and `server-option`; object filtering
+  (`--filter=blob:none`/`blob:limit=...` partial clone) and push-over-v2
+  are not enforced on the wire (receive-pack stays v0, matching git).
+- `rebase` supports linear replay and interactive todo actions
+  (`pick`/`reword`/`edit`/`squash`/`fixup`/`drop`/`exec` via
+  `GIT_SEQUENCE_EDITOR`/`EDITOR`); `--rebase-merges` is not implemented.
+- `submodule` implements `status`/`init`/`update` (incl. `--recursive`),
+  `add`, `deinit`, `foreach`, `sync`, `summary`, and `absorbgitdirs`.
+- `bisect` covers `start`/`good`/`bad`/`skip`/`reset`/`log`/`replay`/`run`
+  and CLI `visualize`/`view`.
 - `gc` repacks (reusing existing pack entries and deltifying loose objects)
-  and prunes, but has no `--aggressive` delta window tuning or cruft-pack
-  handling.
+  and prunes; `--aggressive` forces full fresh deltification. Cruft-pack
+  handling is not implemented.
 - `show`/`for-each-ref` output formatting differs slightly from git in places;
   plumbing output is designed to match where it matters.
 

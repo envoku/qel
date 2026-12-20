@@ -415,6 +415,27 @@ impl Odb {
         Ok(Some(name))
     }
 
+    /// Repack objects from scratch without reusing existing pack entries
+    /// (used by `gc --aggressive` to force fresh deltification).
+    pub fn store_pack_fresh(&self, oids: &[Oid]) -> Result<Option<String>> {
+        let mut fresh = Vec::with_capacity(oids.len());
+        for oid in oids {
+            let obj = self.read(oid)?;
+            fresh.push(crate::pack::PackObj {
+                oid: *oid,
+                ty: obj.0,
+                data: obj.1.clone(),
+            });
+        }
+        if fresh.is_empty() {
+            return Ok(None);
+        }
+        let dir = self.primary_dir().join("pack");
+        let name = crate::pack::store_pack_mixed(&dir, &fresh, Vec::new())?;
+        self.reset_pack_cache();
+        Ok(Some(name))
+    }
+
     /// Loose-object hex for an oid string like "ab12..." -> path
     #[allow(dead_code)]
     pub fn loose_object_exists(&self, oid: &Oid) -> bool {

@@ -4754,7 +4754,8 @@ fn cmd_check_ignore(args: &[String]) -> Result<i32> {
 
 /// gc: repack all reachable objects into a single pack, drop loose
 /// objects and old packs, then pack-refs.
-fn cmd_gc(_args: &[String]) -> Result<i32> {
+fn cmd_gc(args: &[String]) -> Result<i32> {
+    let aggressive = args.iter().any(|a| a == "--aggressive");
     let repo = get_repo()?;
     // tips: every ref tip, HEAD, reflog entries, index blobs
     let mut tips: Vec<Oid> = repo.all_ref_oids()?;
@@ -4774,7 +4775,11 @@ fn cmd_gc(_args: &[String]) -> Result<i32> {
     let objects = revwalk::reachable_objects(&repo, &tips)?;
     let mut objects: Vec<Oid> = objects.into_iter().collect();
     objects.sort();
-    let new_pack = repo.odb.store_pack_inputs(&objects)?;
+    let new_pack = if aggressive {
+        repo.odb.store_pack_fresh(&objects)?
+    } else {
+        repo.odb.store_pack_inputs(&objects)?
+    };
     // prune loose objects now covered by the pack
     let objects_dir = repo.odb.primary_dir();
     let mut pruned = 0usize;
@@ -4895,6 +4900,13 @@ fn cmd_mktag(_args: &[String]) -> Result<i32> {
 
 // ============================== rebase ==============================
 
+#[derive(Clone)]
+struct RebaseTodo {
+    action: String, // pick|reword|edit|squash|fixup|drop|exec
+    oid: Oid,
+    text: String,   // subject or exec command
+}
+
 /// State for an in-progress rebase (git-compatible rebase-merge layout:
 /// real `git status`/`git rebase --continue` understands this dir).
 struct RebaseState {
@@ -4902,14 +4914,59 @@ struct RebaseState {
     head_name: String, // refs/heads/x the rebase will move
     onto: Oid,
     orig_head: Oid,
-    /// remaining "pick <oid> <subject>" entries
-    todo: Vec<(Oid, String)>,
+    todo: Vec<RebaseTodo>,
     msgnum: usize,
     end: usize,
 }
 
 fn rebase_state_dir(repo: &Repo) -> std::path::PathBuf {
     repo.git_dir.join("rebase-merge")
+}
+
+fn parse_rebase_todo(text: &str) -> Vec<RebaseTodo> {
+    let mut todo = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut it = l.splitn(2, ' ');
+        let Some(raw_act) = it.next() else {
+            continue;
+        };
+        let rest = it.next().unwrap_or("").trim();
+        let action = match raw_act {
+            "p" | "pick" => "pick",
+            "r" | "reword" => "reword",
+            "e" | "edit" => "edit",
+            "s" | "squash" => "squash",
+            "f" | "fixup" => "fixup",
+            "d" | "drop" => "drop",
+            "x" | "exec" => "exec",
+            _ => continue,
+        };
+        if action == "exec" {
+            if !rest.is_empty() {
+                todo.push(RebaseTodo {
+                    action: "exec".to_string(),
+                    oid: Oid::ZERO,
+                    text: rest.to_string(),
+                });
+            }
+            continue;
+        }
+        let mut it2 = rest.splitn(2, ' ');
+        if let Some(sha) = it2.next() {
+            if let Ok(o) = Oid::from_hex(sha) {
+                todo.push(RebaseTodo {
+                    action: action.to_string(),
+                    oid: o,
+                    text: it2.next().unwrap_or("").to_string(),
+                });
+            }
+        }
+    }
+    todo
 }
 
 fn read_rebase_state(repo: &Repo) -> Result<Option<RebaseState>> {
@@ -4921,20 +4978,7 @@ fn read_rebase_state(repo: &Repo) -> Result<Option<RebaseState>> {
     let head_name = rd("head-name").trim().to_string();
     let onto = Oid::from_hex(rd("onto").trim())?;
     let orig_head = Oid::from_hex(rd("orig-head").trim())?;
-    let mut todo = Vec::new();
-    for line in rd("git-rebase-todo").lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        let mut it = l.splitn(3, ' ');
-        let (Some("pick"), Some(sha), subj) = (it.next(), it.next(), it.next()) else {
-            continue;
-        };
-        if let Ok(o) = Oid::from_hex(sha) {
-            todo.push((o, subj.unwrap_or("").to_string()));
-        }
-    }
+    let todo = parse_rebase_todo(&rd("git-rebase-todo"));
     let msgnum = rd("msgnum").trim().parse().unwrap_or(1);
     let end = rd("end").trim().parse().unwrap_or(todo.len() + msgnum - 1);
     Ok(Some(RebaseState {
@@ -4956,8 +5000,12 @@ fn write_rebase_state(_repo: &Repo, st: &RebaseState) -> Result<()> {
     std::fs::write(st.dir.join("msgnum"), format!("{}\n", st.msgnum))?;
     std::fs::write(st.dir.join("end"), format!("{}\n", st.end))?;
     let mut todo = String::new();
-    for (o, s) in &st.todo {
-        todo.push_str(&format!("pick {} {}\n", o.hex(), s));
+    for entry in &st.todo {
+        if entry.action == "exec" {
+            todo.push_str(&format!("exec {}\n", entry.text));
+        } else {
+            todo.push_str(&format!("{} {} {}\n", entry.action, entry.oid.hex(), entry.text));
+        }
     }
     std::fs::write(st.dir.join("git-rebase-todo"), todo)?;
     Ok(())
@@ -4990,6 +5038,7 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
     let repo = get_repo()?;
     let mut mode: Option<&str> = None;
     let mut onto_arg: Option<String> = None;
+    let mut interactive = false;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -5003,7 +5052,7 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
                 onto_arg = args.get(i).cloned();
             }
             s if s.starts_with("--onto=") => onto_arg = Some(s["--onto=".len()..].into()),
-            "-i" | "--interactive" => {}
+            "-i" | "--interactive" => interactive = true,
             "-q" | "--quiet" => {}
             s if !s.starts_with('-') => pos.push(s.to_string()),
             _ => {}
@@ -5090,38 +5139,196 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
     tree::checkout_tree(&repo, &onto_tree, true, false)?;
     refs::update_head(&repo, &onto, &format!("rebase (start): checkout {}", onto.short(7)))?;
 
-    let total = picks.len();
+    let mut todo: Vec<RebaseTodo> = picks
+        .into_iter()
+        .map(|(oid, text)| RebaseTodo {
+            action: "pick".to_string(),
+            oid,
+            text,
+        })
+        .collect();
+    if interactive {
+        let dir = rebase_state_dir(&repo);
+        std::fs::create_dir_all(&dir)?;
+        let todo_path = dir.join("git-rebase-todo");
+        let mut buf = String::new();
+        for e in &todo {
+            buf.push_str(&format!("pick {} {}\n", e.oid.hex(), e.text));
+        }
+        std::fs::write(&todo_path, buf)?;
+        let editor = std::env::var("GIT_SEQUENCE_EDITOR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("GIT_EDITOR").ok().filter(|s| !s.is_empty()))
+            .or_else(|| std::env::var("VISUAL").ok().filter(|s| !s.is_empty()))
+            .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()));
+        if let Some(ed) = editor {
+            let cmd = format!("{} \"{}\"", ed, todo_path.display());
+            #[cfg(unix)]
+            let st = std::process::Command::new("sh").arg("-c").arg(&cmd).status()?;
+            #[cfg(not(unix))]
+            let st = std::process::Command::new("cmd").arg("/C").arg(&cmd).status()?;
+            if !st.success() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(GitError::InvalidInput("sequence editor failed".into()));
+            }
+        }
+        let edited = std::fs::read_to_string(&todo_path)?;
+        todo = parse_rebase_todo(&edited);
+        if todo.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("Nothing to do");
+            return Ok(0);
+        }
+    }
+    let total = todo.len();
     let mut st = RebaseState {
         dir: rebase_state_dir(&repo),
         head_name,
         onto,
         orig_head,
-        todo: picks,
+        todo,
         msgnum: 1,
         end: total,
     };
     rebase_drive(&repo, &mut st)
 }
 
-/// Apply todo entries until empty or a conflict stops us.
+/// Apply todo entries until empty or a conflict/edit/exec stops us.
 fn rebase_drive(repo: &Repo, st: &mut RebaseState) -> Result<i32> {
-    while let Some((oid, subj)) = st.todo.first().cloned() {
-        match rebase_pick(repo, &oid, &subj) {
-            Ok(true) => {
+    while let Some(entry) = st.todo.first().cloned() {
+        match entry.action.as_str() {
+            "drop" => {
                 st.todo.remove(0);
                 st.msgnum += 1;
             }
-            Ok(false) => {
-                write_rebase_state(repo, st)?;
-                eprintln!("error: could not apply {}... {}", oid.short(7), subj);
-                eprintln!("hint: Resolve all conflicts manually, mark them as resolved with");
-                eprintln!("hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".");
-                return Ok(1);
+            "exec" => {
+                let work = repo.work_dir()?.to_path_buf();
+                eprintln!("Executing: {}", entry.text);
+                #[cfg(unix)]
+                let status = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&entry.text)
+                    .current_dir(&work)
+                    .status()?;
+                #[cfg(not(unix))]
+                let status = std::process::Command::new("cmd")
+                    .arg("/C")
+                    .arg(&entry.text)
+                    .current_dir(&work)
+                    .status()?;
+                st.todo.remove(0);
+                st.msgnum += 1;
+                if !status.success() {
+                    write_rebase_state(repo, st)?;
+                    eprintln!("warning: execution failed: {}", entry.text);
+                    return Ok(status.code().unwrap_or(1));
+                }
             }
-            Err(e) => {
-                write_rebase_state(repo, st)?;
-                return Err(e);
+            "squash" | "fixup" => {
+                let is_squash = entry.action == "squash";
+                match rebase_pick(repo, &entry.oid, &entry.text) {
+                    Ok(true) => {
+                        let new_head = repo.head_oid()?.ok_or_else(|| GitError::InvalidInput("no HEAD".into()))?;
+                        let new_c = revwalk::load_commit(repo, &new_head)?;
+                        if let Some(prev_oid) = new_c.parents.first().copied() {
+                            let prev_c = revwalk::load_commit(repo, &prev_oid)?;
+                            let msg = if is_squash {
+                                format!("{}\n\n{}", prev_c.message.trim_end(), new_c.message.trim_end())
+                            } else {
+                                prev_c.message.clone()
+                            };
+                            let squashed = create_commit(
+                                repo,
+                                new_c.tree,
+                                prev_c.parents.clone(),
+                                &msg,
+                                Some(prev_c.author.clone()),
+                            )?;
+                            refs::update_head(
+                                repo,
+                                &squashed,
+                                &format!("rebase ({}): {}", entry.action, prev_c.summary()),
+                            )?;
+                        }
+                        st.todo.remove(0);
+                        st.msgnum += 1;
+                    }
+                    Ok(false) => {
+                        write_rebase_state(repo, st)?;
+                        eprintln!("error: could not apply {}... {}", entry.oid.short(7), entry.text);
+                        return Ok(1);
+                    }
+                    Err(e) => {
+                        write_rebase_state(repo, st)?;
+                        return Err(e);
+                    }
+                }
             }
+            "edit" => match rebase_pick(repo, &entry.oid, &entry.text) {
+                Ok(true) => {
+                    st.todo.remove(0);
+                    st.msgnum += 1;
+                    write_rebase_state(repo, st)?;
+                    eprintln!("Stopped at {}... {}", entry.oid.short(7), entry.text);
+                    return Ok(0);
+                }
+                Ok(false) => {
+                    write_rebase_state(repo, st)?;
+                    eprintln!("error: could not apply {}... {}", entry.oid.short(7), entry.text);
+                    return Ok(1);
+                }
+                Err(e) => {
+                    write_rebase_state(repo, st)?;
+                    return Err(e);
+                }
+            },
+            _ => match rebase_pick(repo, &entry.oid, &entry.text) {
+                Ok(true) => {
+                    if entry.action == "reword" {
+                        if let Some(h) = repo.head_oid()? {
+                            let c = revwalk::load_commit(repo, &h)?;
+                            let msg_path = st.dir.join("COMMIT_EDITMSG");
+                            let _ = std::fs::create_dir_all(&st.dir);
+                            std::fs::write(&msg_path, &c.message)?;
+                            let editor = std::env::var("GIT_EDITOR")
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| std::env::var("VISUAL").ok().filter(|s| !s.is_empty()))
+                                .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()));
+                            if let Some(ed) = editor {
+                                let cmd = format!("{} \"{}\"", ed, msg_path.display());
+                                #[cfg(unix)]
+                                let _ = std::process::Command::new("sh").arg("-c").arg(&cmd).status()?;
+                                #[cfg(not(unix))]
+                                let _ = std::process::Command::new("cmd").arg("/C").arg(&cmd).status()?;
+                                let new_msg = std::fs::read_to_string(&msg_path)?;
+                                let amended = create_commit(
+                                    repo,
+                                    c.tree,
+                                    c.parents.clone(),
+                                    &new_msg,
+                                    Some(c.author.clone()),
+                                )?;
+                                refs::update_head(repo, &amended, "rebase (reword)")?;
+                            }
+                        }
+                    }
+                    st.todo.remove(0);
+                    st.msgnum += 1;
+                }
+                Ok(false) => {
+                    write_rebase_state(repo, st)?;
+                    eprintln!("error: could not apply {}... {}", entry.oid.short(7), entry.text);
+                    eprintln!("hint: Resolve all conflicts manually, mark them as resolved with");
+                    eprintln!("hint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".");
+                    return Ok(1);
+                }
+                Err(e) => {
+                    write_rebase_state(repo, st)?;
+                    return Err(e);
+                }
+            },
         }
     }
     rebase_finish(repo, st)
@@ -5157,23 +5364,25 @@ fn rebase_continue(repo: &Repo) -> Result<i32> {
     }
     // If the worktree/index differs from HEAD, commit the resolution first
     // (the stopped pick). Compare index tree vs HEAD tree.
-    if let Some((oid, subj)) = st.todo.first().cloned() {
-        let head = repo.head_oid()?;
-        let staged_tree = tree::write_tree_from_index(repo, &index)?;
-        let head_tree = head
-            .map(|h| revwalk::load_commit(repo, &h).map(|c| c.tree).unwrap_or(Oid::ZERO))
-            .unwrap_or(Oid::ZERO);
-        if staged_tree != head_tree {
-            // commit the user's resolution, preserving the original author+message
-            let c = revwalk::load_commit(repo, &oid)?;
-            if let Some(h) = head {
-                let new_oid =
-                    create_commit(repo, staged_tree, vec![h], &c.message, Some(c.author.clone()))?;
-                refs::update_head(repo, &new_oid, &format!("rebase (pick): {}", subj))?;
+    if let Some(entry) = st.todo.first().cloned() {
+        if entry.action != "exec" && entry.action != "drop" {
+            let head = repo.head_oid()?;
+            let staged_tree = tree::write_tree_from_index(repo, &index)?;
+            let head_tree = head
+                .map(|h| revwalk::load_commit(repo, &h).map(|c| c.tree).unwrap_or(Oid::ZERO))
+                .unwrap_or(Oid::ZERO);
+            if staged_tree != head_tree {
+                // commit the user's resolution, preserving the original author+message
+                let c = revwalk::load_commit(repo, &entry.oid)?;
+                if let Some(h) = head {
+                    let new_oid =
+                        create_commit(repo, staged_tree, vec![h], &c.message, Some(c.author.clone()))?;
+                    refs::update_head(repo, &new_oid, &format!("rebase (pick): {}", entry.text))?;
+                }
             }
+            st.todo.remove(0);
+            st.msgnum += 1;
         }
-        st.todo.remove(0);
-        st.msgnum += 1;
     }
     rebase_drive(repo, &mut st)
 }
@@ -5709,8 +5918,94 @@ fn cmd_bisect(args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
+        "run" => {
+            let cmd_parts = &rest[1..];
+            if cmd_parts.is_empty() {
+                return Err(GitError::InvalidInput(
+                    "usage: bisect run <cmd> [<arg>...]".into(),
+                ));
+            }
+            if !bisect_in_progress(&repo) {
+                return Err(GitError::InvalidInput(
+                    "You need to start by \"git bisect start\"".into(),
+                ));
+            }
+            let (good_term, bad_term) = bisect_terms(&repo);
+            let cmd_str = cmd_parts.join(" ");
+            let _ = std::fs::write(repo.git_dir.join("BISECT_RUN"), format!("{}\n", cmd_str));
+            loop {
+                let head = repo.head_oid()?.ok_or_else(|| {
+                    GitError::InvalidInput("no HEAD".into())
+                })?;
+                eprintln!("running '{}'", cmd_str);
+                let status = if cmd_parts.len() == 1 {
+                    #[cfg(unix)]
+                    {
+                        std::process::Command::new("sh")
+                            .arg("-c")
+                            .arg(&cmd_parts[0])
+                            .status()?
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::process::Command::new("cmd")
+                            .arg("/C")
+                            .arg(&cmd_parts[0])
+                            .status()?
+                    }
+                } else {
+                    std::process::Command::new(&cmd_parts[0])
+                        .args(&cmd_parts[1..])
+                        .status()?
+                };
+                let code = status.code().unwrap_or(128);
+                if code >= 128 {
+                    eprintln!("bisect run aborted (exit code {})", code);
+                    return Ok(code);
+                }
+                let term = if code == 0 {
+                    good_term.as_str()
+                } else if code == 125 {
+                    "skip"
+                } else {
+                    bad_term.as_str()
+                };
+                bisect_mark(&repo, term, &head)?;
+                bisect_log(&repo, &format!("{} {}", term, head.hex()));
+                let prev = head;
+                bisect_next(&repo)?;
+                let after = repo.head_oid()?;
+                // Stop when bisect_next did not move HEAD (found first bad commit
+                // or still waiting for both good and bad markers).
+                if after == Some(prev) {
+                    return Ok(0);
+                }
+            }
+        }
+        "visualize" | "view" => {
+            let (good_term, bad_term) = bisect_terms(&repo);
+            let bads = bisect_marked(&repo, &bad_term)?;
+            let goods = bisect_marked(&repo, &good_term)?;
+            let mut exclude = std::collections::HashSet::new();
+            for g in &goods {
+                for o in revwalk::rev_list(&repo, &[*g])? {
+                    exclude.insert(o);
+                }
+            }
+            let mut shown = std::collections::HashSet::new();
+            for b in &bads {
+                for o in revwalk::rev_list(&repo, &[*b])? {
+                    if !exclude.contains(&o) && shown.insert(o) {
+                        if let Ok(c) = revwalk::load_commit(&repo, &o) {
+                            println!("{} {}", o.short(7), c.summary());
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
         _ => Err(GitError::InvalidInput(
-            "usage: bisect start|bad|good|skip|reset|log|replay".into(),
+            "usage: bisect start|bad|good|skip|reset|log|replay|run|visualize".into(),
         )),
     }
 }
@@ -5745,23 +6040,32 @@ fn bisect_next(repo: &Repo) -> Result<i32> {
         return Ok(0);
     }
     // candidates: ancestors of (any) bad, excluding ancestors of goods/skips
+    // and already-marked bad commits.
     let mut exclude: std::collections::HashSet<Oid> = std::collections::HashSet::new();
     for g in goods.iter().chain(skips.iter()) {
         for o in revwalk::rev_list(repo, &[*g])? {
             exclude.insert(o);
         }
     }
+    let bad_set: std::collections::HashSet<Oid> = bads.iter().copied().collect();
     let mut cands: Vec<Oid> = Vec::new();
     for b in &bads {
         for o in revwalk::rev_list(repo, &[*b])? {
-            if !exclude.contains(&o) && !cands.contains(&o) {
+            if !exclude.contains(&o) && !bad_set.contains(&o) && !cands.contains(&o) {
                 cands.push(o);
             }
         }
     }
     if cands.is_empty() {
-        // done — the (single) bad marker is the first bad commit
-        let first = bads[0];
+        // done — pick the oldest marked bad commit (no other bad is its ancestor)
+        let mut first = bads[0];
+        for b in &bads {
+            if let Ok(anc) = revwalk::reachable_set(repo, &first) {
+                if *b != first && anc.contains(b) {
+                    first = *b;
+                }
+            }
+        }
         let c = revwalk::load_commit(repo, &first)?;
         println!("{} is the first {} commit", first.hex(), bad_term);
         println!("commit {}", first.hex());
@@ -5926,14 +6230,33 @@ fn cmd_submodule(args: &[String]) -> Result<i32> {
     match sub.as_str() {
         "status" => submodule_status(&repo, &rest),
         "init" => submodule_init(&repo, &rest),
-        "update" => submodule_update(&repo, &rest, args.iter().any(|a| a == "--init")),
+        "update" => submodule_update(
+            &repo,
+            &rest,
+            args.iter().any(|a| a == "--init"),
+            args.iter().any(|a| a == "--recursive"),
+        ),
         "add" => submodule_add(&repo, &rest),
-        "absorbgitdirs" | "deinit" | "summary" | "foreach" | "sync" => {
-            eprintln!("qel: submodule {} is not implemented", sub);
-            Ok(1)
-        }
+        "deinit" => submodule_deinit(
+            &repo,
+            &rest,
+            args.iter().any(|a| a == "-f" || a == "--force"),
+            args.iter().any(|a| a == "--all"),
+        ),
+        "foreach" => submodule_foreach(
+            &repo,
+            &rest,
+            args.iter().any(|a| a == "--recursive"),
+        ),
+        "sync" => submodule_sync(
+            &repo,
+            &rest,
+            args.iter().any(|a| a == "--recursive"),
+        ),
+        "summary" => submodule_summary(&repo, &rest),
+        "absorbgitdirs" => submodule_absorbgitdirs(&repo, &rest),
         _ => Err(GitError::InvalidInput(
-            "usage: submodule add|status|init|update".into(),
+            "usage: submodule add|status|init|update|deinit|foreach|sync|summary|absorbgitdirs".into(),
         )),
     }
 }
@@ -6032,7 +6355,7 @@ fn submodule_init(repo: &Repo, filter: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn submodule_update(repo: &Repo, filter: &[String], init: bool) -> Result<i32> {
+fn submodule_update(repo: &Repo, filter: &[String], init: bool, recursive: bool) -> Result<i32> {
     let mods = gitmodules(repo);
     let links = index_gitlinks(repo)?;
     let work = repo.work_dir()?.to_path_buf();
@@ -6110,9 +6433,208 @@ fn submodule_update(repo: &Repo, filter: &[String], init: bool) -> Result<i32> {
                 refs::update_head(&sub_repo, want, "submodule: checkout")?;
                 eprintln!("Submodule path '{}': checked out '{}'", path, want.hex());
             }
+            if recursive && sub_dir.join(".gitmodules").exists() {
+                let sub_rc = submodule_update(&sub_repo, &[], init, true)?;
+                if sub_rc != 0 {
+                    rc = sub_rc;
+                }
+            }
         }
     }
     Ok(rc)
+}
+
+/// Remove a key from the repo's local config file.
+fn config_unset(repo: &Repo, key: &str) -> Result<()> {
+    let path = repo.common_dir.join("config");
+    let mut cfg = crate::config::Config::load(&path);
+    let _ = cfg.unset(key);
+    cfg.save()
+}
+
+fn submodule_deinit(repo: &Repo, filter: &[String], force: bool, all: bool) -> Result<i32> {
+    if filter.is_empty() && !all {
+        return Err(GitError::InvalidInput(
+            "Use '--all' if you really want to deinitialize all submodules".into(),
+        ));
+    }
+    let work = repo.work_dir()?.to_path_buf();
+    for (name, path, _) in gitmodules(repo) {
+        if !all && !filter.iter().any(|f| f == &path || f == &name) {
+            continue;
+        }
+        let sub_dir = work.join(&path);
+        let _ = config_unset(repo, &format!("submodule.{}.url", name));
+        let _ = config_unset(repo, &format!("submodule.{}.path", name));
+        if sub_dir.exists() && (force || sub_dir.join(".git").exists()) {
+            if sub_dir.is_dir() {
+                for entry in std::fs::read_dir(&sub_dir)? {
+                    let e = entry?;
+                    let p = e.path();
+                    if p.is_dir() {
+                        std::fs::remove_dir_all(&p)?;
+                    } else {
+                        std::fs::remove_file(&p)?;
+                    }
+                }
+            }
+            println!("Cleared directory '{}'", path);
+        }
+    }
+    Ok(0)
+}
+
+fn submodule_foreach(repo: &Repo, args: &[String], recursive: bool) -> Result<i32> {
+    let cmd_str = args.join(" ");
+    if cmd_str.is_empty() {
+        return Err(GitError::InvalidInput(
+            "usage: submodule foreach [--recursive] <command>".into(),
+        ));
+    }
+    let work = repo.work_dir()?.to_path_buf();
+    for (name, path, _) in gitmodules(repo) {
+        let sub_dir = work.join(&path);
+        if !sub_dir.join(".git").exists() {
+            continue;
+        }
+        let sub_repo = Repo::discover(&sub_dir)?;
+        let sha1 = sub_repo
+            .head_oid()?
+            .map(|o| o.hex().to_string())
+            .unwrap_or_default();
+        println!("Entering '{}'", path);
+        #[cfg(unix)]
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd_str)
+            .current_dir(&sub_dir)
+            .env("name", &name)
+            .env("sm_path", &path)
+            .env("displaypath", &path)
+            .env("sha1", &sha1)
+            .env("toplevel", &work)
+            .status()?;
+        #[cfg(not(unix))]
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg(&cmd_str)
+            .current_dir(&sub_dir)
+            .env("name", &name)
+            .env("sm_path", &path)
+            .env("displaypath", &path)
+            .env("sha1", &sha1)
+            .env("toplevel", &work)
+            .status()?;
+        let code = status.code().unwrap_or(1);
+        if code != 0 {
+            return Ok(code);
+        }
+        if recursive && sub_dir.join(".gitmodules").exists() {
+            let sub_rc = submodule_foreach(&sub_repo, args, true)?;
+            if sub_rc != 0 {
+                return Ok(sub_rc);
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn submodule_sync(repo: &Repo, filter: &[String], recursive: bool) -> Result<i32> {
+    let work = repo.work_dir()?.to_path_buf();
+    for (name, path, url) in gitmodules(repo) {
+        if !filter.is_empty() && !filter.iter().any(|f| f == &path || f == &name) {
+            continue;
+        }
+        if url.is_empty() {
+            continue;
+        }
+        println!("Synchronizing submodule url for '{}'", path);
+        config_set(repo, &format!("submodule.{}.url", name), &url)?;
+        let sub_dir = work.join(&path);
+        if sub_dir.join(".git").exists() {
+            let sub_repo = Repo::discover(&sub_dir)?;
+            if sub_repo.work_dir().map(|w| w == sub_dir.as_path()).unwrap_or(false) {
+                config_set(&sub_repo, "remote.origin.url", &url)?;
+                if recursive && sub_dir.join(".gitmodules").exists() {
+                    submodule_sync(&sub_repo, &[], true)?;
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn submodule_summary(repo: &Repo, args: &[String]) -> Result<i32> {
+    let links = index_gitlinks(repo)?;
+    let work = repo.work_dir()?.to_path_buf();
+    let base_links = if let Some(spec) = args.first() {
+        let rev = revision::rev_parse_commit(repo, spec)?;
+        let tree_oid = tree::peel_to_tree(repo, &rev)?;
+        let mut entries = BTreeMap::new();
+        tree::flatten_tree(repo, &tree_oid, "", &mut entries)?;
+        let mut m = BTreeMap::new();
+        for (p, (mode, oid)) in entries {
+            if mode == 0o160000 {
+                m.insert(p, oid);
+            }
+        }
+        m
+    } else {
+        links.clone()
+    };
+    for (path, rec) in &base_links {
+        let sub_dir = work.join(path);
+        let cur = if sub_dir.join(".git").exists() {
+            Repo::discover(&sub_dir).ok().and_then(|r| r.head_oid().ok().flatten())
+        } else {
+            None
+        };
+        if let Some(h) = cur {
+            if h != *rec {
+                println!(
+                    "* {} {}...{}:",
+                    path,
+                    rec.short(7),
+                    h.short(7)
+                );
+                if let Ok(sub_repo) = Repo::discover(&sub_dir) {
+                    if let Ok(c) = revwalk::load_commit(&sub_repo, &h) {
+                        println!("  > {}", c.summary());
+                    }
+                }
+            }
+        } else {
+            println!("* {} {}...0000000:", path, rec.short(7));
+        }
+    }
+    Ok(0)
+}
+
+fn submodule_absorbgitdirs(repo: &Repo, filter: &[String]) -> Result<i32> {
+    let work = repo.work_dir()?.to_path_buf();
+    let modules_root = repo.common_dir.join("modules");
+    for (name, path, _) in gitmodules(repo) {
+        if !filter.is_empty() && !filter.iter().any(|f| f == &path || f == &name) {
+            continue;
+        }
+        let sub_dir = work.join(&path);
+        let dot_git = sub_dir.join(".git");
+        if dot_git.is_dir() {
+            let dst = modules_root.join(&name);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if !dst.exists() {
+                std::fs::rename(&dot_git, &dst)?;
+                let gitfile = format!("gitdir: {}\n", dst.display());
+                std::fs::write(&dot_git, gitfile)?;
+                let sub_repo = Repo::discover(&sub_dir)?;
+                config_set(&sub_repo, "core.worktree", &sub_dir.display().to_string())?;
+                println!("Migrating git directory of '{}' from '{}' to '{}'", name, dot_git.display(), dst.display());
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn submodule_add(repo: &Repo, args: &[String]) -> Result<i32> {
