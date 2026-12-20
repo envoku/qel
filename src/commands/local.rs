@@ -183,6 +183,22 @@ fn cmd_cat_file(args: &[String]) -> Result<i32> {
     let mode = &args[0];
     let spec = &args[1];
     let oid = revision::rev_parse(&repo, spec)?;
+    if mode == "-e" {
+        return if repo.odb.has(&oid) {
+            Ok(0)
+        } else {
+            Err(GitError::NotFound(format!("object {} not found", oid)))
+        };
+    }
+    if mode == "-p" {
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+        if repo.odb.stream_loose_blob(&oid, &mut out)? {
+            use std::io::Write;
+            out.flush()?;
+            return Ok(0);
+        }
+    }
     let obj = repo.odb.read(&oid)?;
     match mode.as_str() {
         "-t" => println!("{}", obj.0.name()),

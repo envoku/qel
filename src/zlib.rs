@@ -46,9 +46,9 @@ fn inflate_impl(data: &[u8], size_hint: usize, zlib_header: bool) -> Result<(Vec
                     // No progress possible: input is exhausted mid-stream.
                     return Err(GitError::Parse("deflate: truncated stream".into()));
                 }
-                // Geometric growth avoids O(N^2) realloc/copy on large objects
-                // when size_hint is 0 (e.g. loose object reads).
-                out.reserve(out.capacity().max(64 * 1024));
+                // Capped geometric growth avoids both O(N^2) linear growth and
+                // multi-MB over-allocation on large streams when size_hint is 0.
+                out.reserve(out.capacity().clamp(64 * 1024, 2 * 1024 * 1024));
             }
         }
     }

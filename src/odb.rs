@@ -317,6 +317,34 @@ impl Odb {
         self.locate(oid).is_some()
     }
 
+    /// Stream a loose blob directly to `w` without buffering the whole object.
+    /// Returns `Ok(true)` if streamed, `Ok(false)` if packed or not a blob.
+    pub fn stream_loose_blob(&self, oid: &Oid, w: &mut dyn std::io::Write) -> Result<bool> {
+        use std::io::{BufRead, BufReader};
+        for store in &self.stores {
+            let path = store.loose_path(oid);
+            if !path.is_file() {
+                continue;
+            }
+            let file = std::fs::File::open(&path)?;
+            let mut dec = BufReader::with_capacity(
+                64 * 1024,
+                flate2::read::ZlibDecoder::new(BufReader::with_capacity(64 * 1024, file)),
+            );
+            let mut header = Vec::with_capacity(32);
+            let n = dec.read_until(0, &mut header)?;
+            if n == 0 || header.last() != Some(&0) {
+                return Ok(false);
+            }
+            if !header.starts_with(b"blob ") {
+                return Ok(false);
+            }
+            std::io::copy(&mut dec, w)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Write object as loose if not already present (anywhere).
     pub fn write(&self, ty: ObjType, data: &[u8]) -> Result<Oid> {
         let oid = crate::object::hash_object(ty, data);
