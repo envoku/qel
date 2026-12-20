@@ -5,6 +5,17 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-20
+
+### Added
+
+- Global `-c key=value` overrides now take effect via `ConfigSet::get()`
+  (covering `credential.helper`, `user.name`/`email`, and other keys).
+- `grep` now supports `-i`, `-l`, `-v`, `-c`, `-w`, `-F`, `-E`, `-e <pat>`,
+  BRE `\|` alternation, `-- <path>` filtering, and exit code `1` on no match.
+- `push` accepts `--force-with-lease` (and `--force-with-lease=<spec>`).
+- Updated built-in `skills/qel/SKILL.md` to reflect `v0.2.0–v0.4.0` features.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
