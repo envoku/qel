@@ -161,22 +161,11 @@ Validated against Git 2.43.0:
 
 ## Known limitations
 
-- Protocol v2 covers `ls-refs`/`fetch`/`object-info` including `deepen`,
-  `deepen-since`, `deepen-not`, and `server-option`; object filtering
-  (`--filter=blob:none`/`blob:limit=...` partial clone) and push-over-v2
-  are not enforced on the wire (receive-pack stays v0, matching git).
-- `rebase` supports linear replay and interactive todo actions
-  (`pick`/`reword`/`edit`/`squash`/`fixup`/`drop`/`exec` via
-  `GIT_SEQUENCE_EDITOR`/`EDITOR`); `--rebase-merges` is not implemented.
-- `submodule` implements `status`/`init`/`update` (incl. `--recursive`),
-  `add`, `deinit`, `foreach`, `sync`, `summary`, and `absorbgitdirs`.
-- `bisect` covers `start`/`good`/`bad`/`skip`/`reset`/`log`/`replay`/`run`
-  and CLI `visualize`/`view`.
-- `gc` repacks (reusing existing pack entries and deltifying loose objects)
-  and prunes; `--aggressive` forces full fresh deltification. Cruft-pack
-  handling is not implemented.
-- `show`/`for-each-ref` output formatting differs slightly from git in places;
-  plumbing output is designed to match where it matters.
+- `receive-pack` (push) stays on protocol v0, matching Git.
+- Protocol v2 `filter` supports `blob:none` and `blob:limit=<N>` (with `k`/`m`/`g`
+  suffixes) on the server side; partial clone promisor metadata is not written.
+- `show`/`for-each-ref` output formatting may differ slightly from Git in rare
+  edge cases; plumbing output is designed to match where it matters.
 
 ## Documentation
 

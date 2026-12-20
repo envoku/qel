@@ -891,7 +891,7 @@ const V2_CAPS: &[&str] = &[
     "version 2",
     "agent=qel/0.1",
     "ls-refs=unborn",
-    "fetch=shallow wait-for-done",
+    "fetch=shallow filter wait-for-done",
     "server-option",
     "object-format=sha1",
     "object-info",
@@ -1408,6 +1408,126 @@ fn build_pack_shallow(
     Ok(crate::pack::write_pack_mixed(&fresh, reused)?.0)
 }
 
+enum FilterMode {
+    None,
+    BlobNone,
+    BlobLimit(usize),
+}
+
+fn parse_filter_spec(spec: Option<&str>) -> FilterMode {
+    let Some(s) = spec else {
+        return FilterMode::None;
+    };
+    if s == "blob:none" {
+        return FilterMode::BlobNone;
+    }
+    if let Some(lim) = s.strip_prefix("blob:limit=") {
+        let (num_str, mult) = if let Some(n) = lim.strip_suffix('k').or_else(|| lim.strip_suffix('K')) {
+            (n, 1024usize)
+        } else if let Some(n) = lim.strip_suffix('m').or_else(|| lim.strip_suffix('M')) {
+            (n, 1024usize * 1024)
+        } else if let Some(n) = lim.strip_suffix('g').or_else(|| lim.strip_suffix('G')) {
+            (n, 1024usize * 1024 * 1024)
+        } else {
+            (lim, 1usize)
+        };
+        if let Ok(n) = num_str.parse::<usize>() {
+            return FilterMode::BlobLimit(n.saturating_mul(mult));
+        }
+    }
+    FilterMode::None
+}
+
+fn build_pack_filtered(
+    repo: &Repo,
+    wants: &[Oid],
+    remote_tips: &[Oid],
+    depth: Option<u32>,
+    client_shallow: &[Oid],
+    filter: &FilterMode,
+) -> Result<Vec<u8>> {
+    if matches!(filter, FilterMode::None) {
+        return match depth {
+            Some(d) => build_pack_shallow(repo, wants, remote_tips, d, client_shallow),
+            None => build_pack_for_push(repo, wants, remote_tips),
+        };
+    }
+    let client_shallow_set: HashSet<Oid> = client_shallow.iter().copied().collect();
+    let mut remote_have: HashSet<Oid> = HashSet::new();
+    for t in remote_tips {
+        for o in crate::revwalk::reachable_objects_if(
+            repo,
+            &[*t],
+            &|o| client_shallow_set.contains(o),
+        )? {
+            remote_have.insert(o);
+        }
+    }
+    let mut included: HashSet<Oid> = HashSet::new();
+    if let Some(d) = depth {
+        let mut level: Vec<Oid> = wants.to_vec();
+        let mut cur = 0u32;
+        while !level.is_empty() && cur < d {
+            let mut next = Vec::new();
+            for oid in &level {
+                if !included.insert(*oid) {
+                    continue;
+                }
+                if let Ok(c) = crate::revwalk::load_commit(repo, oid) {
+                    next.extend(c.parents.iter().copied());
+                }
+            }
+            cur += 1;
+            level = next;
+        }
+    }
+    let mut need: HashSet<Oid> = HashSet::new();
+    let mut stack: Vec<Oid> = wants.to_vec();
+    while let Some(o) = stack.pop() {
+        if remote_have.contains(&o) || !need.insert(o) {
+            continue;
+        }
+        let Some(obj) = repo.odb.read_opt(&o)? else {
+            continue;
+        };
+        match obj.0 {
+            ObjType::Commit => {
+                let c = crate::object::Commit::parse(&obj.1)?;
+                stack.push(c.tree);
+                let stop = depth.is_some() && !included.contains(&o);
+                if !stop && !repo.is_shallow(&o) {
+                    stack.extend(c.parents.iter().copied());
+                }
+            }
+            ObjType::Tree => {
+                for e in crate::object::parse_tree(&obj.1)? {
+                    stack.push(e.oid);
+                }
+            }
+            ObjType::Tag => {
+                let t = crate::object::Tag::parse(&obj.1)?;
+                stack.push(t.object);
+            }
+            ObjType::Blob => {
+                let drop_blob = match filter {
+                    FilterMode::BlobNone => true,
+                    FilterMode::BlobLimit(limit) => obj.1.len() >= *limit,
+                    FilterMode::None => false,
+                };
+                if drop_blob {
+                    need.remove(&o);
+                }
+            }
+        }
+    }
+    let want: Vec<Oid> = need.into_iter().collect();
+    let (reused, fresh) = repo.odb.pack_inputs(&want)?;
+    if reused.is_empty() && fresh.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::pack::write_pack_mixed(&fresh, reused)?.0)
+}
+
 fn serve_v2_fetch(repo: &Repo, args: &[String], w: &mut dyn Write) -> Result<()> {
     let mut wants = Vec::new();
     let mut haves = Vec::new();
@@ -1541,11 +1661,9 @@ fn serve_v2_fetch(repo: &Repo, args: &[String], w: &mut dyn Write) -> Result<()>
         w.write_all(b"0001")?;
     }
     let remote_tips: &[Oid] = if haves_known.is_empty() { &[] } else { &haves_known };
-    let pack = match deepen_abs {
-        Some(d) => build_pack_shallow(repo, &wants, remote_tips, d, &client_shallow)?,
-        None => build_pack_for_push(repo, &wants, remote_tips)?,
-    };
-    let _ = (sideband_all, filter_spec); // packfile content is band-1 either way in v2
+    let filter_mode = parse_filter_spec(filter_spec.as_deref());
+    let pack = build_pack_filtered(repo, &wants, remote_tips, deepen_abs, &client_shallow, &filter_mode)?;
+    let _ = sideband_all; // packfile content is band-1 either way in v2
     if pack.is_empty() {
         w.write_all(pktline::FLUSH)?;
     } else {

@@ -4756,6 +4756,7 @@ fn cmd_check_ignore(args: &[String]) -> Result<i32> {
 /// objects and old packs, then pack-refs.
 fn cmd_gc(args: &[String]) -> Result<i32> {
     let aggressive = args.iter().any(|a| a == "--aggressive");
+    let cruft = args.iter().any(|a| a == "--cruft");
     let repo = get_repo()?;
     // tips: every ref tip, HEAD, reflog entries, index blobs
     let mut tips: Vec<Oid> = repo.all_ref_oids()?;
@@ -4783,6 +4784,7 @@ fn cmd_gc(args: &[String]) -> Result<i32> {
     // prune loose objects now covered by the pack
     let objects_dir = repo.odb.primary_dir();
     let mut pruned = 0usize;
+    let mut unreachable_loose: Vec<(Oid, u32, std::path::PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(objects_dir)? {
         let sub = entry?;
         let name = sub.file_name();
@@ -4806,11 +4808,58 @@ fn cmd_gc(args: &[String]) -> Result<i32> {
                     }
                     std::fs::remove_file(f.path())?;
                     pruned += 1;
+                } else if cruft {
+                    let mtime = f
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as u32)
+                        .unwrap_or(0);
+                    unreachable_loose.push((oid, mtime, f.path()));
                 }
             }
         }
         // drop now-empty fanout dir
         let _ = std::fs::remove_dir(sub.path());
+    }
+    let mut cruft_pack: Option<String> = None;
+    if cruft && !unreachable_loose.is_empty() {
+        unreachable_loose.sort_by_key(|(o, _, _)| *o);
+        let cruft_oids: Vec<Oid> = unreachable_loose.iter().map(|(o, _, _)| *o).collect();
+        if let Some(base) = repo.odb.store_pack_fresh(&cruft_oids)? {
+            // Write standard Git MTME sidecar file (version 1, SHA-1).
+            let pack_dir = objects_dir.join("pack");
+            let pack_path = pack_dir.join(format!("{}.pack", base));
+            let pack_bytes = std::fs::read(&pack_path).unwrap_or_default();
+            let pack_checksum = if pack_bytes.len() >= 20 {
+                &pack_bytes[pack_bytes.len() - 20..]
+            } else {
+                &[0u8; 20][..]
+            };
+            let mut mtme = Vec::with_capacity(12 + unreachable_loose.len() * 4 + 40);
+            mtme.extend_from_slice(b"MTME");
+            mtme.extend_from_slice(&1u32.to_be_bytes());
+            mtme.extend_from_slice(&1u32.to_be_bytes());
+            for (_, mt, _) in &unreachable_loose {
+                mtme.extend_from_slice(&mt.to_be_bytes());
+            }
+            mtme.extend_from_slice(pack_checksum);
+            let self_sum = crate::sha1::sha1(&mtme);
+            mtme.extend_from_slice(&self_sum);
+            let mtimes_path = pack_dir.join(format!("{}.mtimes", base));
+            std::fs::write(&mtimes_path, mtme)?;
+            for (_, _, p) in unreachable_loose {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644));
+                }
+                let _ = std::fs::remove_file(&p);
+                pruned += 1;
+            }
+            cruft_pack = Some(base);
+        }
     }
     // drop old packs other than the fresh one — objects are all in it.
     // Honor *.keep packs (git repack preserves them) and never touch
@@ -4827,6 +4876,7 @@ fn cmd_gc(args: &[String]) -> Result<i32> {
                 .strip_suffix(".pack")
                 .or_else(|| name.strip_suffix(".idx"))
                 .or_else(|| name.strip_suffix(".rev"))
+                .or_else(|| name.strip_suffix(".mtimes"))
                 .map(|s| s.to_string());
             if let Some(b) = base {
                 pack_bases.insert(b);
@@ -4834,10 +4884,13 @@ fn cmd_gc(args: &[String]) -> Result<i32> {
         }
     }
     for base in pack_bases {
-        if Some(&base) == new_pack.as_ref() || keep.contains(&base) {
+        if Some(&base) == new_pack.as_ref()
+            || Some(&base) == cruft_pack.as_ref()
+            || keep.contains(&base)
+        {
             continue;
         }
-        for ext in ["pack", "idx", "rev", "keep", "bitmap", "promisor"] {
+        for ext in ["pack", "idx", "rev", "mtimes", "keep", "bitmap", "promisor"] {
             let p = pack_dir.join(format!("{}.{}", base, ext));
             if p.exists() {
                 #[cfg(unix)]
@@ -4943,12 +4996,15 @@ fn parse_rebase_todo(text: &str) -> Vec<RebaseTodo> {
             "f" | "fixup" => "fixup",
             "d" | "drop" => "drop",
             "x" | "exec" => "exec",
+            "l" | "label" => "label",
+            "t" | "reset" => "reset",
+            "m" | "merge" => "merge",
             _ => continue,
         };
-        if action == "exec" {
+        if matches!(action, "exec" | "label" | "reset") {
             if !rest.is_empty() {
                 todo.push(RebaseTodo {
-                    action: "exec".to_string(),
+                    action: action.to_string(),
                     oid: Oid::ZERO,
                     text: rest.to_string(),
                 });
@@ -5001,8 +5057,8 @@ fn write_rebase_state(_repo: &Repo, st: &RebaseState) -> Result<()> {
     std::fs::write(st.dir.join("end"), format!("{}\n", st.end))?;
     let mut todo = String::new();
     for entry in &st.todo {
-        if entry.action == "exec" {
-            todo.push_str(&format!("exec {}\n", entry.text));
+        if matches!(entry.action.as_str(), "exec" | "label" | "reset") {
+            todo.push_str(&format!("{} {}\n", entry.action, entry.text));
         } else {
             todo.push_str(&format!("{} {} {}\n", entry.action, entry.oid.hex(), entry.text));
         }
@@ -5039,6 +5095,7 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
     let mut mode: Option<&str> = None;
     let mut onto_arg: Option<String> = None;
     let mut interactive = false;
+    let mut rebase_merges = false;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -5053,6 +5110,8 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
             }
             s if s.starts_with("--onto=") => onto_arg = Some(s["--onto=".len()..].into()),
             "-i" | "--interactive" => interactive = true,
+            "-r" | "--rebase-merges" => rebase_merges = true,
+            s if s.starts_with("--rebase-merges=") => rebase_merges = true,
             "-q" | "--quiet" => {}
             s if !s.starts_with('-') => pos.push(s.to_string()),
             _ => {}
@@ -5111,7 +5170,7 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
         .filter(|o| !exclude.contains(o))
         .filter_map(|o| {
             revwalk::load_commit(&repo, &o).ok().and_then(|c| {
-                if c.parents.len() > 1 {
+                if !rebase_merges && c.parents.len() > 1 {
                     None
                 } else {
                     Some((o, c.summary()))
@@ -5141,10 +5200,16 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
 
     let mut todo: Vec<RebaseTodo> = picks
         .into_iter()
-        .map(|(oid, text)| RebaseTodo {
-            action: "pick".to_string(),
-            oid,
-            text,
+        .map(|(oid, text)| {
+            let is_merge = rebase_merges
+                && revwalk::load_commit(&repo, &oid)
+                    .map(|c| c.parents.len() > 1)
+                    .unwrap_or(false);
+            RebaseTodo {
+                action: if is_merge { "merge" } else { "pick" }.to_string(),
+                oid,
+                text,
+            }
         })
         .collect();
     if interactive {
@@ -5196,9 +5261,63 @@ fn cmd_rebase(args: &[String]) -> Result<i32> {
 
 /// Apply todo entries until empty or a conflict/edit/exec stops us.
 fn rebase_drive(repo: &Repo, st: &mut RebaseState) -> Result<i32> {
+    let mut labels: BTreeMap<String, Oid> = BTreeMap::new();
+    let mut rewritten: BTreeMap<Oid, Oid> = BTreeMap::new();
     while let Some(entry) = st.todo.first().cloned() {
         match entry.action.as_str() {
             "drop" => {
+                st.todo.remove(0);
+                st.msgnum += 1;
+            }
+            "label" => {
+                if let Some(h) = repo.head_oid()? {
+                    labels.insert(entry.text.clone(), h);
+                }
+                st.todo.remove(0);
+                st.msgnum += 1;
+            }
+            "reset" => {
+                let target = if let Some(o) = labels.get(&entry.text) {
+                    *o
+                } else if entry.text == "onto" {
+                    st.onto
+                } else {
+                    revision::rev_parse_commit(repo, &entry.text)?
+                };
+                let t = tree::peel_to_tree(repo, &target)?;
+                tree::checkout_tree(repo, &t, true, false)?;
+                refs::update_head(repo, &target, &format!("rebase (reset): {}", entry.text))?;
+                st.todo.remove(0);
+                st.msgnum += 1;
+            }
+            "merge" => {
+                let orig_c = revwalk::load_commit(repo, &entry.oid)?;
+                let head = repo.head_oid()?.ok_or_else(|| GitError::InvalidInput("no HEAD".into()))?;
+                let mut parents = vec![head];
+                for p in orig_c.parents.iter().skip(1) {
+                    let mapped = rewritten.get(p).copied().unwrap_or(*p);
+                    if !parents.contains(&mapped) {
+                        parents.push(mapped);
+                    }
+                }
+                let base_map = match orig_c.parents.first() {
+                    Some(p) => commit_map(repo, p)?,
+                    None => BTreeMap::new(),
+                };
+                let our_map = commit_map(repo, &head)?;
+                let their_map = commit_map(repo, &entry.oid)?;
+                let merge = merge_trees(repo, &base_map, &our_map, &their_map, "HEAD", &entry.text)?;
+                let work = repo.work_dir()?.to_path_buf();
+                apply_merge_to_index_worktree(repo, &merge, &work)?;
+                if !merge.conflicts.is_empty() {
+                    write_rebase_state(repo, st)?;
+                    eprintln!("error: could not apply merge {}... {}", entry.oid.short(7), entry.text);
+                    return Ok(1);
+                }
+                let tree_oid = write_tree_from_map(repo, &merge.result_map)?;
+                let new_oid = create_commit(repo, tree_oid, parents, &orig_c.message, Some(orig_c.author.clone()))?;
+                refs::update_head(repo, &new_oid, &format!("rebase (merge): {}", orig_c.summary()))?;
+                rewritten.insert(entry.oid, new_oid);
                 st.todo.remove(0);
                 st.msgnum += 1;
             }
