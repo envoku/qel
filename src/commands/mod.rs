@@ -48,7 +48,16 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
                 print_usage();
                 return Ok(0);
             }
-            "-c" => i += 1, // config override: accepted, ignored
+            "-c" => {
+                i += 1;
+                if let Some(kv) = args.get(i) {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        crate::config::set_cli_override(k.trim(), v);
+                    } else {
+                        crate::config::set_cli_override(kv.trim(), "true");
+                    }
+                }
+            }
             s if s.starts_with("--git-dir") => {
                 if s == "--git-dir" {
                     i += 1;

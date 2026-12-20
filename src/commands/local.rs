@@ -3267,34 +3267,140 @@ fn cmd_clean(args: &[String]) -> Result<i32> {
 
 fn cmd_grep(args: &[String]) -> Result<i32> {
     let (repo, ignore) = repo_and_ignore()?;
-    let mut pattern: Option<String> = None;
+    let mut patterns: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     let mut line_numbers = false;
-    for a in args {
-        match a.as_str() {
+    let mut files_only = false;
+    let mut ignore_case = false;
+    let mut invert = false;
+    let mut count_only = false;
+    let mut word_match = false;
+    let mut fixed = false;
+    let mut extended = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                paths.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             "-n" | "--line-number" => line_numbers = true,
-            "-l" | "--files-with-matches" => {}
-            s if pattern.is_none() && !s.starts_with('-') => pattern = Some(s.to_string()),
+            "-l" | "--files-with-matches" => files_only = true,
+            "-i" | "--ignore-case" => ignore_case = true,
+            "-v" | "--invert-match" => invert = true,
+            "-c" | "--count" => count_only = true,
+            "-w" | "--word-regexp" => word_match = true,
+            "-F" | "--fixed-strings" => fixed = true,
+            "-E" | "--extended-regexp" => extended = true,
+            "-e" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    patterns.push(p.clone());
+                }
+            }
+            s if s.starts_with("-e") && s.len() > 2 => patterns.push(s[2..].to_string()),
+            s if patterns.is_empty() && !s.starts_with('-') => patterns.push(s.to_string()),
+            s if !s.starts_with('-') => paths.push(s.to_string()),
             _ => {}
         }
+        i += 1;
     }
-    let pat = pattern.ok_or_else(|| GitError::InvalidInput("usage: grep <pattern>".into()))?;
-    let files = worktree::scan_worktree(&repo, &ignore, false)?;
-    let work = repo.work_dir()?.to_path_buf();
-    for f in &files {
-        let path = work.join(f);
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for (n, line) in text.lines().enumerate() {
-                if line.contains(&pat) {
-                    if line_numbers {
-                        println!("{}:{}:{}", f, n + 1, line);
-                    } else {
-                        println!("{}:{}", f, line);
-                    }
-                }
+    if patterns.is_empty() {
+        return Err(GitError::InvalidInput("usage: grep [options] <pattern> [-- <path>...]".into()));
+    }
+    // Split alternation patterns: BRE `\|` (default) or ERE `|` (`-E`).
+    let mut terms: Vec<String> = Vec::new();
+    for p in &patterns {
+        if fixed {
+            terms.push(p.clone());
+        } else if extended {
+            for part in p.split('|') {
+                terms.push(part.to_string());
+            }
+        } else {
+            for part in p.split(r"\|") {
+                terms.push(part.to_string());
             }
         }
     }
-    Ok(0)
+    let norm_terms: Vec<String> = if ignore_case {
+        terms.iter().map(|t| t.to_lowercase()).collect()
+    } else {
+        terms
+    };
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let line_matches = |line: &str| -> bool {
+        let hay = if ignore_case {
+            line.to_lowercase()
+        } else {
+            line.to_string()
+        };
+        let matched = norm_terms.iter().any(|t| {
+            if t.is_empty() {
+                return true;
+            }
+            if !word_match {
+                return hay.contains(t.as_str());
+            }
+            let hb = hay.as_bytes();
+            let tb = t.as_bytes();
+            let mut pos = 0usize;
+            while pos + tb.len() <= hb.len() {
+                if let Some(rel) = hb[pos..].windows(tb.len()).position(|w| w == tb) {
+                    let s = pos + rel;
+                    let e = s + tb.len();
+                    let ok_l = s == 0 || !is_word(hb[s - 1]);
+                    let ok_r = e == hb.len() || !is_word(hb[e]);
+                    if ok_l && ok_r {
+                        return true;
+                    }
+                    pos = s + 1;
+                } else {
+                    break;
+                }
+            }
+            false
+        });
+        matched != invert
+    };
+    let rel_specs = if paths.is_empty() {
+        Vec::new()
+    } else {
+        rel_paths(&repo, &paths)?
+    };
+    let files = worktree::scan_worktree(&repo, &ignore, false)?;
+    let work = repo.work_dir()?.to_path_buf();
+    let mut any_match = false;
+    for f in &files {
+        if !rel_specs.is_empty() && !path_match(f, &rel_specs) {
+            continue;
+        }
+        let path = work.join(f);
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let mut cnt = 0usize;
+            for (n, line) in text.lines().enumerate() {
+                if line_matches(line) {
+                    any_match = true;
+                    cnt += 1;
+                    if files_only {
+                        println!("{}", f);
+                        break;
+                    }
+                    if !count_only {
+                        if line_numbers {
+                            println!("{}:{}:{}", f, n + 1, line);
+                        } else {
+                            println!("{}:{}", f, line);
+                        }
+                    }
+                }
+            }
+            if count_only && cnt > 0 && !files_only {
+                println!("{}:{}", f, cnt);
+            }
+        }
+    }
+    Ok(if any_match { 0 } else { 1 })
 }
 
 fn cmd_merge_file(args: &[String]) -> Result<i32> {

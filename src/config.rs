@@ -2,6 +2,30 @@
 
 use crate::util::Result;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+fn cli_overrides() -> &'static Mutex<Vec<(String, String)>> {
+    static OVERRIDES: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Record a `-c key=value` override from the command line.
+pub fn set_cli_override(key: &str, value: &str) {
+    if let Ok(mut guard) = cli_overrides().lock() {
+        guard.push((key.to_lowercase(), value.to_string()));
+    }
+}
+
+/// Look up the last matching `-c key=value` override (case-insensitive key).
+pub fn get_cli_override(key: &str) -> Option<String> {
+    let target = key.to_lowercase();
+    let guard = cli_overrides().lock().ok()?;
+    guard
+        .iter()
+        .rev()
+        .find(|(k, _)| k == &target)
+        .map(|(_, v)| v.clone())
+}
 
 #[derive(Debug, Clone)]
 struct Line {
@@ -380,6 +404,9 @@ impl ConfigSet {
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
+        if let Some(v) = get_cli_override(key) {
+            return Some(v);
+        }
         for c in &self.configs {
             if let Some(v) = c.get(key) {
                 return Some(v);

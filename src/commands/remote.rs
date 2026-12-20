@@ -790,6 +790,8 @@ fn cmd_push(args: &[String]) -> Result<i32> {
     while i < args.len() {
         match args[i].as_str() {
             "-f" | "--force" => force = true,
+            "--force-with-lease" => force = true,
+            s if s.starts_with("--force-with-lease=") => force = true,
             "-u" | "--set-upstream" => set_upstream = true,
             "-d" | "--delete" => delete = true,
             "-q" | "--quiet" => quiet = true,
