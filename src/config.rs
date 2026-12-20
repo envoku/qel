@@ -16,10 +16,70 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Config {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut lines = Vec::new();
+        let mut seen = Vec::new();
+        Self::load_with_includes(path, &mut lines, &mut seen, 0);
         Config {
             path: path.to_path_buf(),
-            lines: text.lines().map(|l| Line { raw: l.to_string() }).collect(),
+            lines,
+        }
+    }
+
+    fn load_with_includes(path: &Path, out: &mut Vec<Line>, seen: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if seen.contains(&canon) {
+            return;
+        }
+        seen.push(canon);
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let cwd_str = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut cur_sec = String::new();
+        let mut cur_sub: Option<String> = None;
+        for l in text.lines() {
+            out.push(Line { raw: l.to_string() });
+            let t = l.trim();
+            if let Some((s, sb)) = Config::parse_header(t) {
+                cur_sec = s;
+                cur_sub = sb;
+                continue;
+            }
+            if let Some((k, v)) = Config::parse_key_value(t) {
+                if k != "path" {
+                    continue;
+                }
+                let should_include = if cur_sec == "include" && cur_sub.is_none() {
+                    true
+                } else if cur_sec == "includeif" {
+                    match cur_sub.as_deref() {
+                        Some(cond) => {
+                            if let Some(pat) = cond.strip_prefix("gitdir/i:") {
+                                match_gitdir(&cwd_str, pat, true)
+                            } else if let Some(pat) = cond.strip_prefix("gitdir:") {
+                                match_gitdir(&cwd_str, pat, false)
+                            } else {
+                                false
+                            }
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if should_include {
+                    let inc_path = expand_config_path(&v, base_dir);
+                    Self::load_with_includes(&inc_path, out, seen, depth + 1);
+                }
+            }
         }
     }
 
@@ -239,7 +299,41 @@ pub fn parse_bool(v: &str) -> bool {
 
 /// Split "section.subsection.key" -> (section, Some(sub), key)
 /// or "section.key" -> (section, None, key).
-pub fn split_key(key: &str) -> Option<(String, Option<String>, String)> {
+pub fn expand_config_path(raw: &str, base_dir: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else {
+        base_dir.join(p)
+    }
+}
+
+fn match_gitdir(cwd: &str, pat: &str, ignore_case: bool) -> bool {
+    let norm_pat = if let Some(rest) = pat.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            PathBuf::from(home).join(rest).to_string_lossy().to_string()
+        } else {
+            pat.to_string()
+        }
+    } else {
+        pat.to_string()
+    };
+    let (hay, needle) = if ignore_case {
+        (cwd.to_lowercase(), norm_pat.to_lowercase())
+    } else {
+        (cwd.to_string(), norm_pat)
+    };
+    let needle = needle.trim_end_matches('/');
+    let hay = hay.trim_end_matches('/');
+    hay == needle || hay.starts_with(&format!("{}/", needle)) || hay.contains(needle)
+}
+
+fn split_key(key: &str) -> Option<(String, Option<String>, String)> {
     let mut parts = key.splitn(2, '.');
     let sec = parts.next()?.to_lowercase();
     let rest = parts.next()?;

@@ -76,6 +76,8 @@ pub fn run(cmd: &str, args: &[String]) -> Result<i32> {
         "worktree" => cmd_worktree(args),
         "bisect" => cmd_bisect(args),
         "submodule" => cmd_submodule(args),
+        "notes" => cmd_notes(args),
+        "replace" => cmd_replace(args),
         _ => Err(GitError::InvalidInput(format!("unknown command: {}", cmd))),
     }
 }
@@ -730,10 +732,26 @@ fn cmd_commit(args: &[String]) -> Result<i32> {
         );
         message = edit_message(&repo, &initial)?;
     }
+    // Run pre-commit hook if present and executable.
+    if !run_hook(&repo, "pre-commit", &[])? {
+        return Ok(1);
+    }
     if message.trim().is_empty() && !allow_empty_msg {
         return Err(GitError::InvalidInput(
             "Aborting commit due to empty commit message.".into(),
         ));
+    }
+    // Run commit-msg hook against COMMIT_EDITMSG if present.
+    let msg_path = repo.git_dir.join("COMMIT_EDITMSG");
+    let _ = std::fs::write(&msg_path, &message);
+    let msg_path_str = msg_path.to_string_lossy().to_string();
+    if !run_hook(&repo, "commit-msg", &[&msg_path_str])? {
+        return Ok(1);
+    }
+    if let Ok(updated) = std::fs::read_to_string(&msg_path) {
+        if !updated.trim().is_empty() || allow_empty_msg {
+            message = updated;
+        }
     }
     let author = match author_arg {
         Some(a) => {
@@ -779,10 +797,9 @@ fn cmd_commit(args: &[String]) -> Result<i32> {
         let changes = tree::diff_flat_maps(&old_map, &new_map).len();
         println!(" {} file{} changed", changes, if changes == 1 { "" } else { "s" });
     }
+    let _ = run_hook(&repo, "post-commit", &[]);
     Ok(0)
 }
-
-// ============================== status ==============================
 
 fn cmd_status(args: &[String]) -> Result<i32> {
     let (repo, ignore) = repo_and_ignore()?;
@@ -6818,5 +6835,199 @@ fn submodule_add(repo: &Repo, args: &[String]) -> Result<i32> {
     index.insert_sorted(crate::index::entry_from_stat(&meta, gm_oid, ".gitmodules"));
     index.sort();
     index.save(&repo.index_path())?;
+    Ok(0)
+}
+
+// ============================== hooks ==============================
+
+/// Execute `<hooks>/<name>` if it exists (and is executable on Unix).
+/// Honors `core.hooksPath` when configured. Returns `Ok(true)` if hook
+/// succeeded or does not exist; `Ok(false)` if it exited non-zero.
+fn run_hook(repo: &Repo, name: &str, args: &[&str]) -> Result<bool> {
+    let hooks_dir = match repo.config_get("core.hooksPath") {
+        Some(p) if !p.is_empty() => {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_absolute() {
+                pb
+            } else {
+                repo.work_dir().unwrap_or(&repo.git_dir).join(pb)
+            }
+        }
+        _ => repo.common_dir.join("hooks"),
+    };
+    let hook = hooks_dir.join(name);
+    if !hook.is_file() {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&hook) {
+            if meta.permissions().mode() & 0o111 == 0 {
+                return Ok(true);
+            }
+        }
+    }
+    let work = repo.work_dir().unwrap_or(&repo.git_dir).to_path_buf();
+    let status = std::process::Command::new(&hook)
+        .args(args)
+        .current_dir(&work)
+        .env("GIT_DIR", &repo.git_dir)
+        .status()?;
+    Ok(status.success())
+}
+
+// ============================== notes ==============================
+
+fn cmd_notes(args: &[String]) -> Result<i32> {
+    let repo = get_repo()?;
+    let notes_ref = "refs/notes/commits";
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+
+    let load_notes_map = |repo: &Repo| -> Result<BTreeMap<String, (u32, Oid)>> {
+        if let Some(tip) = repo.resolve_ref(notes_ref)? {
+            let t = tree::peel_to_tree(repo, &tip)?;
+            let mut m = BTreeMap::new();
+            tree::flatten_tree(repo, &t, "", &mut m)?;
+            Ok(m)
+        } else {
+            Ok(BTreeMap::new())
+        }
+    };
+    let save_notes_map = |repo: &Repo, map: &BTreeMap<String, (u32, Oid)>, msg: &str| -> Result<()> {
+        let t = write_tree_from_map(repo, map)?;
+        let parents = match repo.resolve_ref(notes_ref)? {
+            Some(p) => vec![p],
+            None => Vec::new(),
+        };
+        let c = create_commit(repo, t, parents, msg, None)?;
+        refs::update_ref(repo, notes_ref, &c, None, msg)
+    };
+
+    match sub {
+        "list" => {
+            let map = load_notes_map(&repo)?;
+            for (path, (_, blob)) in map {
+                println!("{} {}", blob.hex(), path.replace('/', ""));
+            }
+            Ok(0)
+        }
+        "show" => {
+            let spec = rest.first().map(|s| s.as_str()).unwrap_or("HEAD");
+            let oid = revision::rev_parse(&repo, spec)?;
+            let hex = oid.hex();
+            let map = load_notes_map(&repo)?;
+            let entry = map
+                .get(&hex)
+                .or_else(|| map.get(&format!("{}/{}", &hex[..2], &hex[2..])));
+            if let Some((_, blob)) = entry {
+                let obj = repo.odb.read(blob)?;
+                print!("{}", String::from_utf8_lossy(&obj.1));
+                Ok(0)
+            } else {
+                Err(GitError::NotFound(format!("No note found for object {}.", hex)))
+            }
+        }
+        "add" => {
+            let mut msg = String::new();
+            let mut force = false;
+            let mut target_spec: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "-f" | "--force" => force = true,
+                    "-m" => {
+                        i += 1;
+                        if let Some(m) = rest.get(i) {
+                            if !msg.is_empty() {
+                                msg.push('\n');
+                            }
+                            msg.push_str(m);
+                        }
+                    }
+                    s if s.starts_with("-m") => msg.push_str(&s[2..]),
+                    s if !s.starts_with('-') => target_spec = Some(s.to_string()),
+                    _ => {}
+                }
+                i += 1;
+            }
+            if !msg.ends_with('\n') && !msg.is_empty() {
+                msg.push('\n');
+            }
+            let oid = revision::rev_parse(&repo, target_spec.as_deref().unwrap_or("HEAD"))?;
+            let hex = oid.hex();
+            let mut map = load_notes_map(&repo)?;
+            if !force && (map.contains_key(&hex) || map.contains_key(&format!("{}/{}", &hex[..2], &hex[2..]))) {
+                return Err(GitError::InvalidInput(format!(
+                    "Cannot add notes. Found existing notes for object {}. Use '-f' to overwrite.",
+                    hex
+                )));
+            }
+            let blob = repo.odb.write(ObjType::Blob, msg.as_bytes())?;
+            map.remove(&format!("{}/{}", &hex[..2], &hex[2..]));
+            map.insert(hex, (0o100644, blob));
+            save_notes_map(&repo, &map, "Notes added by 'qel notes add'")?;
+            Ok(0)
+        }
+        "remove" => {
+            let spec = rest.first().map(|s| s.as_str()).unwrap_or("HEAD");
+            let oid = revision::rev_parse(&repo, spec)?;
+            let hex = oid.hex();
+            let mut map = load_notes_map(&repo)?;
+            let r1 = map.remove(&hex).is_some();
+            let r2 = map.remove(&format!("{}/{}", &hex[..2], &hex[2..])).is_some();
+            if r1 || r2 {
+                save_notes_map(&repo, &map, "Notes removed by 'qel notes remove'")?;
+            }
+            Ok(0)
+        }
+        _ => Err(GitError::InvalidInput(
+            "usage: notes [list | show [<object>] | add [-f] -m <msg> [<object>] | remove [<object>]]".into(),
+        )),
+    }
+}
+
+// ============================== replace ==============================
+
+fn cmd_replace(args: &[String]) -> Result<i32> {
+    let repo = get_repo()?;
+    let mut delete = false;
+    let mut list = false;
+    let mut pos: Vec<String> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-d" | "--delete" => delete = true,
+            "-l" | "--list" => list = true,
+            s if !s.starts_with('-') => pos.push(s.to_string()),
+            _ => {}
+        }
+    }
+    if list || (!delete && pos.is_empty()) {
+        for (name, _) in repo.list_refs("refs/replace/")? {
+            if let Some(hex) = name.strip_prefix("refs/replace/") {
+                println!("{}", hex);
+            }
+        }
+        return Ok(0);
+    }
+    if delete {
+        for spec in &pos {
+            let oid = revision::rev_parse(&repo, spec)?;
+            let ref_name = format!("refs/replace/{}", oid.hex());
+            refs::delete_ref(&repo, &ref_name)?;
+            println!("Deleted replace ref '{}'", oid.hex());
+        }
+        return Ok(0);
+    }
+    if pos.len() < 2 {
+        return Err(GitError::InvalidInput(
+            "usage: replace [-l] | [-d] <object> | <object> <replacement>".into(),
+        ));
+    }
+    let obj = revision::rev_parse(&repo, &pos[0])?;
+    let rep = revision::rev_parse(&repo, &pos[1])?;
+    let ref_name = format!("refs/replace/{}", obj.hex());
+    refs::update_ref(&repo, &ref_name, &rep, None, "replace")?;
     Ok(0)
 }

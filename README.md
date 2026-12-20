@@ -1,14 +1,13 @@
 # qel
 
-A complete Git implementation in Rust. **Every Git behavior is implemented
-in-tree** — the object model, the index, refs, packfiles and delta chains,
-the pkt-line wire protocol, transports, and both ends of protocols v0
-**and v2**. The only external crates are byte-level and wire-level
-primitives: zlib compression ([`zlib-rs`](https://github.com/trifectatechfoundation/zlib-rs)
+A self-contained, pure-Rust Git implementation covering the core client,
+object store, index, packfiles and delta chains, wire protocols v0 **and v2**,
+and native SSH/HTTPS transports. The only external crates are byte-level and
+wire-level primitives: zlib compression ([`zlib-rs`](https://github.com/trifectatechfoundation/zlib-rs)
 via `flate2`), SHA-1 (RustCrypto `sha1`), CRC32 (`crc32fast`), TLS+HTTP
 (`rustls` via `ureq`), and SSH (`russh`/`tokio`) — object formats,
-protocol negotiation, and semantics are all ours. No `curl`, `ssh`, or
-OpenSSL installation is required.
+protocol negotiation, and core Git semantics are implemented in-tree. No
+`curl`, `ssh`, or OpenSSL installation is required.
 
 qel interoperates with real Git in both directions:
 
@@ -161,11 +160,26 @@ Validated against Git 2.43.0:
 
 ## Known limitations
 
-- `receive-pack` (push) stays on protocol v0, matching Git.
-- Protocol v2 `filter` supports `blob:none` and `blob:limit=<N>` (with `k`/`m`/`g`
-  suffixes) on the server side; partial clone promisor metadata is not written.
-- `show`/`for-each-ref` output formatting may differ slightly from Git in rare
-  edge cases; plumbing output is designed to match where it matters.
+- **Object format**: SHA-1 only (SHA-256 repositories are not yet supported).
+- **Working tree & attributes**: `.gitattributes` (CRLF normalization,
+  smudge/clean filters, LFS, diff drivers), `sparse-checkout`, and GPG/SSH
+  commit/tag signing and verification are not yet implemented.
+- **Auxiliary indexes & partial clone**: `commit-graph`, reachability
+  `bitmap`, `multi-pack-index`, and client promisor metadata for partial
+  clones are not yet written.
+- **Config & hooks**: `include.path`, `includeIf.gitdir:`, `alias`, and basic
+  commit hooks (`pre-commit`, `commit-msg`, `post-commit`, honoring
+  `core.hooksPath`) are supported; `safe.directory` enforcement, server-side
+  hook isolation, and full terminal pager/color parity are not yet implemented.
+- **Protocol & server scope**: `receive-pack` (push) stays on protocol v0
+  (matching Git). Server-side `filter` supports `blob:none` and
+  `blob:limit=<N>`. `qel daemon` serves `git://` without auth/TLS; it is a
+  protocol endpoint, not a multi-tenant Git hosting server.
+- **Formatting**: `show`/`for-each-ref` output formatting may differ slightly
+  from Git in rare edge cases; plumbing output aims to match where it matters.
+- **Windows installer**: prebuilt `x86_64-pc-windows-msvc.zip` binaries are
+  built and published on every release via native Windows CI, while
+  `install.sh` currently targets Linux/macOS only.
 
 ## Documentation
 

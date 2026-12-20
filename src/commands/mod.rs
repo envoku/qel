@@ -20,7 +20,7 @@ const LOCAL_CMDS: &[&str] = &[
     "unpack-objects", "pack-objects", "apply", "format-patch", "describe",
     "gc", "var", "check-ignore", "show-ref", "name-rev", "shortlog",
     "blame", "annotate", "mktag", "rebase", "worktree", "bisect",
-    "submodule", "credential",
+    "submodule", "credential", "notes", "replace",
 ];
 
 const REMOTE_CMDS: &[&str] = &[
@@ -84,10 +84,49 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
     if LOCAL_CMDS.contains(&cmd.as_str()) {
         return local::run(cmd, cmd_args);
     }
+    // Check git alias.<cmd> before reporting unknown command.
+    if let Some(alias_val) = resolve_alias(cmd) {
+        if let Some(shell_cmd) = alias_val.strip_prefix('!') {
+            let mut full = shell_cmd.to_string();
+            for a in cmd_args {
+                full.push(' ');
+                full.push_str(a);
+            }
+            #[cfg(unix)]
+            let st = std::process::Command::new("sh").arg("-c").arg(&full).status()?;
+            #[cfg(not(unix))]
+            let st = std::process::Command::new("cmd").arg("/C").arg(&full).status()?;
+            return Ok(st.code().unwrap_or(1));
+        }
+        let mut expanded: Vec<String> = alias_val
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        expanded.extend(cmd_args.iter().cloned());
+        if expanded.first().map(|s| s.as_str()) != Some(cmd.as_str()) {
+            return dispatch(&expanded);
+        }
+    }
     Err(GitError::InvalidInput(format!(
         "'{}' is not a qel command. See 'qel --help'.",
         cmd
     )))
+}
+
+fn resolve_alias(name: &str) -> Option<String> {
+    let key = format!("alias.{}", name);
+    if let Ok(repo) = get_repo() {
+        if let Some(v) = repo.config_get(&key) {
+            return Some(v);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let cfg = crate::config::Config::load(&std::path::PathBuf::from(home).join(".gitconfig"));
+        if let Some(v) = cfg.get(&key) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 const QEL_SKILL_MD: &str = include_str!("../../skills/qel/SKILL.md");
