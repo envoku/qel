@@ -474,6 +474,6 @@ impl Odb {
 
 #[allow(dead_code)]
 pub fn to_hex_short(oid: &Oid, len: usize) -> String {
-    let h = to_hex(&oid.0);
+    let h = to_hex(oid.as_bytes());
     h[..len.min(40)].to_string()
 }

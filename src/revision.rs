@@ -228,7 +228,7 @@ fn resolve_base(repo: &Repo, base: &str) -> Result<Oid> {
     }
 
     // full hex
-    if base.len() == 40 {
+    if base.len() == 40 || base.len() == 64 {
         if let Ok(oid) = Oid::from_hex(base) {
             return Ok(oid);
         }

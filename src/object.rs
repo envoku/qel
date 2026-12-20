@@ -1,44 +1,150 @@
 use crate::sha1::Sha1;
 use crate::util::{from_hex, to_hex, GitError, Result};
+use sha2::{Digest as Sha2Digest, Sha256};
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+// ============================== Hash algorithm ==============================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HashAlgo {
+    Sha1 = 1,
+    Sha256 = 2,
+}
+
+static OBJECT_FORMAT: AtomicU8 = AtomicU8::new(1);
+
+pub fn set_object_format(algo: HashAlgo) {
+    OBJECT_FORMAT.store(algo as u8, AtomicOrdering::Relaxed);
+}
+
+pub fn object_format() -> HashAlgo {
+    if OBJECT_FORMAT.load(AtomicOrdering::Relaxed) == 2 {
+        HashAlgo::Sha256
+    } else {
+        HashAlgo::Sha1
+    }
+}
+
+#[inline]
+pub fn hash_len() -> usize {
+    match object_format() {
+        HashAlgo::Sha1 => 20,
+        HashAlgo::Sha256 => 32,
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn hash_hex_len() -> usize {
+    hash_len() * 2
+}
+
+pub fn hash_bytes(data: &[u8]) -> Vec<u8> {
+    match object_format() {
+        HashAlgo::Sha1 => {
+            let mut h = Sha1::new();
+            h.update(data);
+            h.finalize().to_vec()
+        }
+        HashAlgo::Sha256 => {
+            let mut h = Sha256::new();
+            h.update(data);
+            h.finalize().to_vec()
+        }
+    }
+}
 
 // ============================== Oid ==============================
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Oid(pub [u8; 20]);
+#[derive(Clone, Copy)]
+pub struct Oid {
+    pub bytes: [u8; 32],
+    pub len: u8,
+}
+
+impl PartialEq for Oid {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Oid {}
+
+impl Hash for Oid {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl PartialOrd for Oid {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Oid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
 
 impl Oid {
-    pub const ZERO: Oid = Oid([0u8; 20]);
+    pub const ZERO: Oid = Oid {
+        bytes: [0u8; 32],
+        len: 20,
+    };
+
+    #[allow(dead_code)]
+    pub fn zero_for_current() -> Oid {
+        Oid {
+            bytes: [0u8; 32],
+            len: hash_len() as u8,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
 
     pub fn from_hex(s: &str) -> Result<Oid> {
         let b = from_hex(s)?;
-        if b.len() != 20 {
+        if b.len() != 20 && b.len() != 32 {
             return Err(GitError::Parse(format!("bad object id: {}", s)));
         }
-        let mut a = [0u8; 20];
-        a.copy_from_slice(&b);
-        Ok(Oid(a))
+        let mut a = [0u8; 32];
+        a[..b.len()].copy_from_slice(&b);
+        Ok(Oid {
+            bytes: a,
+            len: b.len() as u8,
+        })
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Oid> {
-        if b.len() != 20 {
+        if b.len() != 20 && b.len() != 32 {
             return Err(GitError::Parse("bad object id length".into()));
         }
-        let mut a = [0u8; 20];
-        a.copy_from_slice(b);
-        Ok(Oid(a))
+        let mut a = [0u8; 32];
+        a[..b.len()].copy_from_slice(b);
+        Ok(Oid {
+            bytes: a,
+            len: b.len() as u8,
+        })
     }
 
     pub fn is_zero(&self) -> bool {
-        self.0 == [0u8; 20]
+        self.as_bytes().iter().all(|&b| b == 0)
     }
 
     pub fn hex(&self) -> String {
-        to_hex(&self.0)
+        to_hex(self.as_bytes())
     }
 
     pub fn short(&self, n: usize) -> String {
-        self.hex()[..n.min(40)].to_string()
+        let h = self.hex();
+        h[..n.min(h.len())].to_string()
     }
 }
 
@@ -95,15 +201,27 @@ impl ObjType {
     }
 }
 
-/// hash_object: sha1("{type} {len}\\0" + payload)
+/// hash_object: sha1 or sha256("{type} {len}\\0" + payload) per active repo format.
 pub fn hash_object(ty: ObjType, data: &[u8]) -> Oid {
-    let mut h = Sha1::new();
-    h.update(ty.name().as_bytes());
-    h.update(b" ");
-    h.update(data.len().to_string().as_bytes());
-    h.update(b"\0");
-    h.update(data);
-    Oid(h.finalize())
+    let header = format!("{} {}\0", ty.name(), data.len());
+    match object_format() {
+        HashAlgo::Sha1 => {
+            let mut h = Sha1::new();
+            h.update(header.as_bytes());
+            h.update(data);
+            let mut bytes = [0u8; 32];
+            bytes[..20].copy_from_slice(&h.finalize());
+            Oid { bytes, len: 20 }
+        }
+        HashAlgo::Sha256 => {
+            let mut h = Sha256::new();
+            h.update(header.as_bytes());
+            h.update(data);
+            let mut bytes = [0u8; 32];
+            bytes.copy_from_slice(&h.finalize());
+            Oid { bytes, len: 32 }
+        }
+    }
 }
 
 // ============================== Commit ==============================
@@ -366,12 +484,13 @@ pub fn parse_tree(data: &[u8]) -> Result<Vec<TreeEntry>> {
             + sp
             + 1;
         let name = String::from_utf8_lossy(&data[sp + 1..nul]).to_string();
-        if nul + 21 > data.len() {
+        let hlen = hash_len();
+        if nul + 1 + hlen > data.len() {
             return Err(GitError::Parse("tree: truncated oid".into()));
         }
-        let oid = Oid::from_bytes(&data[nul + 1..nul + 21])?;
+        let oid = Oid::from_bytes(&data[nul + 1..nul + 1 + hlen])?;
         entries.push(TreeEntry { mode, name, oid });
-        i = nul + 21;
+        i = nul + 1 + hlen;
     }
     Ok(entries)
 }
@@ -383,7 +502,7 @@ pub fn serialize_tree(entries: &[TreeEntry]) -> Vec<u8> {
         out.extend_from_slice(format!("{:o} ", e.mode).as_bytes());
         out.extend_from_slice(e.name.as_bytes());
         out.push(0);
-        out.extend_from_slice(&e.oid.0);
+        out.extend_from_slice(e.oid.as_bytes());
     }
     out
 }

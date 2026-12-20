@@ -160,7 +160,9 @@ Validated against Git 2.43.0:
 
 ## Known limitations
 
-- **Object format**: SHA-1 only (SHA-256 repositories are not yet supported).
+- **Object format**: SHA-1 and SHA-256 repositories are supported for local
+  operations (`init --object-format=sha256`, index, tree, pack/idx v2).
+  Wire protocol `object-format=sha256` negotiation is not yet advertised.
 - **Working tree & attributes**: `.gitattributes` (CRLF normalization,
   smudge/clean filters, LFS, diff drivers), `sparse-checkout`, and GPG/SSH
   commit/tag signing and verification are not yet implemented.

@@ -72,8 +72,17 @@ impl Repo {
             }
             Err(_) => git_dir.clone(),
         };
-        // bare check via config
-        let cfg = Config::load(&git_dir.join("config"));
+        // bare check and object format detection via config
+        let cfg = Config::load(&common_dir.join("config"));
+        let fmt = cfg
+            .get("extensions.objectformat")
+            .unwrap_or_default()
+            .to_lowercase();
+        if fmt == "sha256" {
+            crate::object::set_object_format(crate::object::HashAlgo::Sha256);
+        } else {
+            crate::object::set_object_format(crate::object::HashAlgo::Sha1);
+        }
         let bare = cfg.get_bool("core.bare").unwrap_or(false);
         let work_dir = if bare {
             None

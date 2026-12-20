@@ -217,9 +217,10 @@ fn load_idx(path: &Path) -> Result<IdxData> {
         for i in 0..256 {
             fanout[i] = be_u32(&raw[8 + i * 4..]);
         }
+        let hlen = crate::object::hash_len();
         let n = fanout[255] as usize;
         let sha_base = 8 + 256 * 4;
-        let crc_base = sha_base + n * 20;
+        let crc_base = sha_base + n * hlen;
         let off_base = crc_base + n * 4;
         let big_base = off_base + n * 4;
         if raw.len() < big_base {
@@ -229,7 +230,7 @@ fn load_idx(path: &Path) -> Result<IdxData> {
         let mut oids = Vec::with_capacity(n);
         let mut offsets = Vec::with_capacity(n);
         for i in 0..n {
-            oids.push(Oid::from_bytes(&raw[sha_base + i * 20..sha_base + i * 20 + 20])?);
+            oids.push(Oid::from_bytes(&raw[sha_base + i * hlen..sha_base + i * hlen + hlen])?);
             let o32 = be_u32(&raw[off_base + i * 4..]);
             let off = if o32 & 0x8000_0000 != 0 {
                 let bi = (o32 & 0x7fff_ffff) as usize;
@@ -341,7 +342,7 @@ impl Pack {
     }
 
     pub fn find_offset(&self, oid: &Oid) -> Option<u64> {
-        let first_byte = oid.0[0] as usize;
+        let first_byte = oid.bytes[0] as usize;
         let lo = if first_byte == 0 {
             0
         } else {
@@ -1163,13 +1164,14 @@ pub fn write_idx_offsets(
     oids: &[Oid],
     offsets: &[u64],
 ) -> Result<Vec<u8>> {
+    let hlen = crate::object::hash_len();
     let mut entries: Vec<(Oid, u64, u32)> = Vec::with_capacity(oids.len());
     for (i, &oid) in oids.iter().enumerate() {
         let start = offsets[i] as usize;
         let end = if i + 1 < offsets.len() {
             offsets[i + 1] as usize
         } else {
-            pack_bytes.len() - 20
+            pack_bytes.len() - hlen
         };
         entries.push((oid, offsets[i], crc32(&pack_bytes[start..end])));
     }
@@ -1177,7 +1179,7 @@ pub fn write_idx_offsets(
 
     let mut fanout = [0u32; 256];
     for e in &entries {
-        fanout[e.0 .0[0] as usize] += 1;
+        fanout[e.0.bytes[0] as usize] += 1;
     }
     for i in 1..256 {
         fanout[i] += fanout[i - 1];
@@ -1190,7 +1192,7 @@ pub fn write_idx_offsets(
         out.extend_from_slice(&f.to_be_bytes());
     }
     for e in &entries {
-        out.extend_from_slice(&e.0 .0);
+        out.extend_from_slice(e.0.as_bytes());
     }
     for e in &entries {
         out.extend_from_slice(&e.2.to_be_bytes());
@@ -1208,10 +1210,8 @@ pub fn write_idx_offsets(
         out.extend_from_slice(&o.to_be_bytes());
     }
     // pack checksum, then idx checksum
-    out.extend_from_slice(&pack_bytes[pack_bytes.len() - 20..]);
-    let mut h = Sha1::new();
-    h.update(&out);
-    let sum = h.finalize();
+    out.extend_from_slice(&pack_bytes[pack_bytes.len() - hlen..]);
+    let sum = crate::object::hash_bytes(&out);
     out.extend_from_slice(&sum);
     Ok(out)
 }
@@ -1224,7 +1224,8 @@ pub fn store_pack_bytes(
     oids: &[Oid],
     offsets: &[u64],
 ) -> Result<String> {
-    let hash = &pack_bytes[pack_bytes.len() - 20..];
+    let hlen = crate::object::hash_len();
+    let hash = &pack_bytes[pack_bytes.len() - hlen..];
     let name = format!("pack-{}", crate::util::to_hex(hash));
     let idx_bytes = write_idx_offsets(pack_bytes, oids, offsets)?;
     std::fs::create_dir_all(dir)?;

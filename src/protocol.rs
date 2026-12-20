@@ -2205,7 +2205,7 @@ pub fn serve_receive_pack_stateless(
             results.push((name.clone(), false, "unpacker error".to_string()));
         }
     } else {
-        let zero = Oid([0u8; 20]);
+        let zero = Oid::ZERO;
         let deny_current = repo.work_dir.is_some();
         let head_branch = repo.current_branch().map(|b| format!("refs/heads/{}", b));
         for (name, old, new) in &updates {

@@ -1275,6 +1275,7 @@ dependencies = [
  "libc",
  "russh",
  "sha1",
+ "sha2",
  "tokio",
  "ureq",
 ]

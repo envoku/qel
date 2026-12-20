@@ -1,7 +1,6 @@
 //! Git index (staging area): read v2/v3/v4, write v2/v3.
 
 use crate::object::Oid;
-use crate::sha1::Sha1;
 use crate::util::{be_u16, be_u32, GitError, Result};
 use std::path::Path;
 
@@ -58,14 +57,13 @@ impl Index {
     }
 
     pub fn parse(raw: &[u8]) -> Result<Index> {
-        if raw.len() < 12 + 20 || &raw[0..4] != b"DIRC" {
+        let hlen = crate::object::hash_len();
+        if raw.len() < 12 + hlen || &raw[0..4] != b"DIRC" {
             return Err(GitError::Parse("index: bad signature".into()));
         }
         // verify checksum
-        let (body, sum) = raw.split_at(raw.len() - 20);
-        let mut h = Sha1::new();
-        h.update(body);
-        if h.finalize() != sum {
+        let (body, sum) = raw.split_at(raw.len() - hlen);
+        if crate::object::hash_bytes(body) != sum {
             return Err(GitError::Parse("index: bad checksum".into()));
         }
         let version = be_u32(&raw[4..8]);
@@ -76,8 +74,9 @@ impl Index {
         let mut pos = 12usize;
         let mut entries = Vec::with_capacity(count);
         let mut prev_path = String::new();
+        let fixed_base = 40 + hlen + 2;
         for _ in 0..count {
-            if pos + 62 > raw.len() {
+            if pos + fixed_base > raw.len() {
                 return Err(GitError::Parse("index: truncated entry".into()));
             }
             let e = &raw[pos..];
@@ -91,13 +90,13 @@ impl Index {
             let uid = be_u32(&e[28..32]);
             let gid = be_u32(&e[32..36]);
             let size = be_u32(&e[36..40]);
-            let oid = Oid::from_bytes(&e[40..60])?;
-            let flags = be_u16(&e[60..62]);
+            let oid = Oid::from_bytes(&e[40..40 + hlen])?;
+            let flags = be_u16(&e[40 + hlen..40 + hlen + 2]);
             let assume_valid = flags & 0x8000 != 0;
             let extended = flags & 0x4000 != 0;
             let stage = ((flags >> 12) & 0x3) as u8;
             let namelen = (flags & 0xFFF) as usize;
-            let mut p = pos + 62;
+            let mut p = pos + fixed_base;
             let (mut skip_worktree, mut intent_to_add) = (false, false);
             if extended {
                 if version < 3 {
@@ -196,7 +195,7 @@ impl Index {
             out.extend_from_slice(&e.uid.to_be_bytes());
             out.extend_from_slice(&e.gid.to_be_bytes());
             out.extend_from_slice(&e.size.to_be_bytes());
-            out.extend_from_slice(&e.oid.0);
+            out.extend_from_slice(e.oid.as_bytes());
             let extended = e.skip_worktree || e.intent_to_add;
             out.extend_from_slice(&e.flags().to_be_bytes());
             if extended {
@@ -210,15 +209,14 @@ impl Index {
                 out.extend_from_slice(&x.to_be_bytes());
             }
             out.extend_from_slice(e.path.as_bytes());
-            let fixed = if extended { 64usize } else { 62usize };
+            let hlen = crate::object::hash_len();
+            let fixed = if extended { 40 + hlen + 4 } else { 40 + hlen + 2 };
             let entry_len = (fixed + e.path.len() + 8) / 8 * 8;
             for _ in 0..entry_len - fixed - e.path.len() {
                 out.push(0);
             }
         }
-        let mut h = Sha1::new();
-        h.update(&out);
-        let sum = h.finalize();
+        let sum = crate::object::hash_bytes(&out);
         out.extend_from_slice(&sum);
         out
     }

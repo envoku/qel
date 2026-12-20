@@ -98,6 +98,7 @@ fn repo_and_ignore() -> Result<(Repo, Ignore)> {
 fn cmd_init(args: &[String]) -> Result<i32> {
     let mut bare = false;
     let mut branch: Option<String> = None;
+    let mut object_format: Option<String> = None;
     let mut dir: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -109,6 +110,13 @@ fn cmd_init(args: &[String]) -> Result<i32> {
             }
             s if s.starts_with("--initial-branch=") => {
                 branch = Some(s["--initial-branch=".len()..].to_string());
+            }
+            "--object-format" => {
+                i += 1;
+                object_format = args.get(i).cloned();
+            }
+            s if s.starts_with("--object-format=") => {
+                object_format = Some(s["--object-format=".len()..].to_string());
             }
             "--quiet" | "-q" => {}
             s if !s.starts_with('-') => dir = Some(s.to_string()),
@@ -126,6 +134,21 @@ fn cmd_init(args: &[String]) -> Result<i32> {
             .unwrap_or_else(|| "master".to_string())
     });
     let repo = crate::repo::init_repo(&path, bare, &branch)?;
+    if let Some(fmt) = object_format.as_deref() {
+        if fmt.eq_ignore_ascii_case("sha256") {
+            let cfg_path = repo.common_dir.join("config");
+            let mut cfg = crate::config::Config::load(&cfg_path);
+            cfg.set("core.repositoryformatversion", "1")?;
+            cfg.set("extensions.objectformat", "sha256")?;
+            cfg.save()?;
+            crate::object::set_object_format(crate::object::HashAlgo::Sha256);
+        } else if !fmt.eq_ignore_ascii_case("sha1") {
+            return Err(GitError::InvalidInput(format!(
+                "unknown hash algorithm '{}'",
+                fmt
+            )));
+        }
+    }
     eprintln!(
         "Initialized empty Git repository in {}/",
         repo.git_dir.display()
