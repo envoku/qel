@@ -5,6 +5,27 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
+### Added
+
+- `include.path`, `includeIf.gitdir:` / `gitdir/i:` config includes with cycle
+  guard.
+- `alias.<name>` command expansion (including `!shell` aliases).
+- Basic commit hooks (`pre-commit`, `commit-msg`, `post-commit`) honoring
+  `core.hooksPath`.
+- `notes` (`list`/`show`/`add -m`/`remove`) backed by `refs/notes/commits`.
+- `replace` (`-l`/`-d`/`<object> <replacement>`) backed by `refs/replace/`.
+- `log -S <string>` / `-S<string>` pickaxe filtering.
+
+### Fixed
+
+- `push` now rejects with `(fetch first)` instead of failing with `object not
+  found` when the remote tip is missing locally.
+- `fetch <remote> <ref>` no longer overwrites `remote_name` with the refspec
+  and expands bare branch names (e.g. `main`).
+- Updated `README.md` positioning and known limitations for accuracy.
+
 ## [0.3.1] - 2026-12-20
 
 ### Performance
