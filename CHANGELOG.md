@@ -5,6 +5,19 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+### Performance
+
+- Streaming `cat-file -p` for loose blobs via `ZlibDecoder` + `BufWriter`
+  (20 MB: `107 ms` -> `16 ms`, faster than `git 2.43` at `23 ms`).
+- `Odb::has()` and `cat-file -e` now use `locate()` with zero decompression.
+- `Odb::write_with_oid()` streams header and body via `deflate_loose_parts()`
+  without allocating a concatenated buffer.
+- Capped geometric buffer growth (up to 2 MiB) in `zlib::inflate_impl`.
+- Tighter delta search pruning in `pack::deltify_chunk` (skip >16 MiB objects,
+  3x/4x size ratios, early exit on >87.5% deltas).
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
