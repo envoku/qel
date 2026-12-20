@@ -417,6 +417,7 @@ fn clone_remote(
 fn cmd_fetch(args: &[String]) -> Result<i32> {
     let repo = get_repo()?;
     let mut remote_name = "origin".to_string();
+    let mut got_remote = false;
     let mut refspecs: Vec<String> = Vec::new();
     let mut quiet = false;
     let mut depth: Option<u32> = None;
@@ -436,8 +437,9 @@ fn cmd_fetch(args: &[String]) -> Result<i32> {
             s if s.starts_with("--depth=") || s.starts_with("--deepen=") => {
                 depth = s[s.find('=').unwrap() + 1..].parse().ok();
             }
-            s if !s.starts_with('-') && remote_name == "origin" => {
-                remote_name = s.to_string()
+            s if !s.starts_with('-') && !got_remote => {
+                remote_name = s.to_string();
+                got_remote = true;
             }
             s if !s.starts_with('-') => refspecs.push(s.to_string()),
             _ => {}
@@ -455,7 +457,17 @@ fn cmd_fetch(args: &[String]) -> Result<i32> {
                 format!("+refs/heads/*:refs/remotes/{}/*", remote_name)
             })
     } else {
-        refspecs.join(" ")
+        refspecs
+            .iter()
+            .map(|r| {
+                if r.contains(':') || r.starts_with("refs/") || r.starts_with("+refs/") {
+                    r.clone()
+                } else {
+                    format!("+refs/heads/{}:refs/remotes/{}/{}", r, remote_name, r)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     fetch_from(&repo, &url, &remote_name, &refspec, depth, unshallow, quiet)
 }
@@ -889,6 +901,12 @@ fn push_remote(
         }
         // non-fast-forward check
         if !force && !old.is_zero() && !new.is_zero() {
+            if !repo.odb.has(&old) {
+                return Err(GitError::InvalidInput(format!(
+                    " ! [rejected]        {} -> {} (fetch first)\nerror: failed to push some refs\nhint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.",
+                    name, name
+                )));
+            }
             let base = revwalk::merge_bases(repo, &old, new)?;
             if !base.iter().any(|b| *b == old) {
                 return Err(GitError::InvalidInput(format!(
@@ -986,6 +1004,12 @@ fn push_local(
             continue;
         }
         if !force && !old.is_zero() && !new.is_zero() {
+            if !repo.odb.has(&old) {
+                return Err(GitError::InvalidInput(format!(
+                    " ! [rejected]        {} -> {} (fetch first)",
+                    name, name
+                )));
+            }
             let base = revwalk::merge_bases(repo, &old, new)?;
             if !base.iter().any(|b| *b == old) {
                 return Err(GitError::InvalidInput(format!(

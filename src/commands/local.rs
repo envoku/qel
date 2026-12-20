@@ -916,6 +916,7 @@ fn cmd_log(args: &[String]) -> Result<i32> {
     let mut pretty: Option<String> = None;
     let mut abbrev_commit = false;
     let mut date_mode = String::new();
+    let mut pickaxe: Option<String> = None;
     let mut spec = "HEAD".to_string();
     let mut paths: Vec<String> = Vec::new();
     let mut i = 0;
@@ -923,6 +924,15 @@ fn cmd_log(args: &[String]) -> Result<i32> {
     while i < args.len() {
         match args[i].as_str() {
             "--oneline" => oneline = true,
+            "-S" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    pickaxe = Some(s.clone());
+                }
+            }
+            s if s.starts_with("-S") && s.len() > 2 => {
+                pickaxe = Some(s[2..].to_string());
+            }
             "-n" | "--max-count" => {
                 i += 1;
                 max = args.get(i).and_then(|s| s.parse().ok());
@@ -1011,6 +1021,51 @@ fn cmd_log(args: &[String]) -> Result<i32> {
                 }
             };
             touched
+        });
+    }
+    // pickaxe filter (-S <string>): keep commits where occurrence count changed
+    if let Some(ref needle) = pickaxe {
+        let needle_bytes = needle.as_bytes();
+        let count_occ = |oid: Option<&Oid>| -> usize {
+            let Some(o) = oid else { return 0 };
+            let Ok(obj) = repo.odb.read(o) else { return 0 };
+            if obj.0 != ObjType::Blob || needle_bytes.is_empty() {
+                return 0;
+            }
+            let hay = &obj.1;
+            let mut cnt = 0usize;
+            let mut pos = 0usize;
+            while pos + needle_bytes.len() <= hay.len() {
+                if let Some(rel) = hay[pos..].windows(needle_bytes.len()).position(|w| w == needle_bytes) {
+                    cnt += 1;
+                    pos += rel + needle_bytes.len();
+                } else {
+                    break;
+                }
+            }
+            cnt
+        };
+        commits.retain(|oid| {
+            let c = match revwalk::load_commit(&repo, oid) {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
+            let new_map = commit_map(&repo, oid).unwrap_or_default();
+            let old_map = c
+                .parents
+                .first()
+                .and_then(|p| commit_map(&repo, p).ok())
+                .unwrap_or_default();
+            let mut changed = false;
+            for (path, _) in tree::diff_flat_maps(&old_map, &new_map) {
+                let old_oid = old_map.get(&path).map(|(_, o)| o);
+                let new_oid = new_map.get(&path).map(|(_, o)| o);
+                if old_oid != new_oid && count_occ(old_oid) != count_occ(new_oid) {
+                    changed = true;
+                    break;
+                }
+            }
+            changed
         });
     }
     if let Some(m) = max {
