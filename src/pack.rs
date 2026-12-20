@@ -786,21 +786,33 @@ fn plan_entries(objects: &[PackObj]) -> (Vec<usize>, Vec<EntryPlan>) {
         for &(pos, oi) in chunk {
             let o = &objects[oi];
             let r = rank(o.ty) as usize;
+            const BIG_FILE_THRESHOLD: usize = 16 * 1024 * 1024;
             let mut best: Option<(usize, Vec<u8>)> = None; // (base order pos, delta)
-            for (bi, bpos, cell) in recent[r].iter().rev().take(WINDOW) {
-                let b = &objects[*bi];
-                // skip mismatched sizes — they never delta well; small objects
-                // need near-identical bases so gate tighter
-                let (lo, hi) = if o.data.len() < 8192 { (4, 4) } else { (8, 8) };
-                if b.data.len() > o.data.len() * hi + 64 || o.data.len() > b.data.len() * lo + 64 {
-                    continue;
-                }
-                let idx = cell.get_or_init(|| DeltaIndex::build(&b.data));
-                let d = create_delta_idx(&b.data, &o.data, idx);
-                if d.len() * 2 < o.data.len()
-                    && best.as_ref().map(|x| d.len() < x.1.len()).unwrap_or(true)
-                {
-                    best = Some((*bpos, d));
+            if o.data.len() <= BIG_FILE_THRESHOLD {
+                let (lo, hi) = if o.data.len() < 8192 { (3, 3) } else { (4, 4) };
+                for (bi, bpos, cell) in recent[r].iter().rev().take(WINDOW) {
+                    let b = &objects[*bi];
+                    if b.data.len() > BIG_FILE_THRESHOLD {
+                        continue;
+                    }
+                    // skip mismatched sizes — they never delta well; small objects
+                    // need near-identical bases so gate tighter
+                    if b.data.len() > o.data.len() * hi + 64
+                        || o.data.len() > b.data.len() * lo + 64
+                    {
+                        continue;
+                    }
+                    let idx = cell.get_or_init(|| DeltaIndex::build(&b.data));
+                    let d = create_delta_idx(&b.data, &o.data, idx);
+                    if d.len() * 2 < o.data.len()
+                        && best.as_ref().map(|x| d.len() < x.1.len()).unwrap_or(true)
+                    {
+                        let excellent = d.len() * 8 < o.data.len();
+                        best = Some((*bpos, d));
+                        if excellent {
+                            break;
+                        }
+                    }
                 }
             }
             let plan = match best {

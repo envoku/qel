@@ -314,7 +314,7 @@ impl Odb {
     }
 
     pub fn has(&self, oid: &Oid) -> bool {
-        self.read_opt(oid).map(|o| o.is_some()).unwrap_or(false)
+        self.locate(oid).is_some()
     }
 
     /// Write object as loose if not already present (anywhere).
@@ -333,9 +333,8 @@ impl Odb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut payload = format!("{} {}\0", ty.name(), data.len()).into_bytes();
-        payload.extend_from_slice(data);
-        let compressed = zlib::deflate_loose(&payload);
+        let header = format!("{} {}\0", ty.name(), data.len());
+        let compressed = zlib::deflate_loose_parts(header.as_bytes(), data);
         crate::util::write_file_atomic(&path, &compressed)?;
         // loose objects are read-only
         #[cfg(unix)]

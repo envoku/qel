@@ -46,7 +46,9 @@ fn inflate_impl(data: &[u8], size_hint: usize, zlib_header: bool) -> Result<(Vec
                     // No progress possible: input is exhausted mid-stream.
                     return Err(GitError::Parse("deflate: truncated stream".into()));
                 }
-                out.reserve(64 * 1024);
+                // Geometric growth avoids O(N^2) realloc/copy on large objects
+                // when size_hint is 0 (e.g. loose object reads).
+                out.reserve(out.capacity().max(64 * 1024));
             }
         }
     }
@@ -60,8 +62,41 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 /// Deflate at git's `core.looseCompression` default (Z_BEST_SPEED).
 /// Loose objects are written/read constantly; git optimizes for speed
 /// here, not ratio.
+#[allow(dead_code)]
 pub fn deflate_loose(data: &[u8]) -> Vec<u8> {
     deflate_impl(data, 1, true)
+}
+
+/// Deflate a Git object header and body sequentially without allocating
+/// a concatenated buffer (eliminates full-object copies on write).
+pub fn deflate_loose_parts(header: &[u8], body: &[u8]) -> Vec<u8> {
+    let total = header.len() + body.len();
+    let bound = total + total / 1000 + 64;
+    let mut out: Vec<u8> = Vec::with_capacity(bound);
+    let mut c = Compress::new(Compression::new(1), true);
+    let mut h_pos = 0usize;
+    while h_pos < header.len() {
+        let before = c.total_in() as usize;
+        let status = c
+            .compress_vec(&header[h_pos..], &mut out, FlushCompress::None)
+            .expect("deflate: compress_vec failed");
+        h_pos += c.total_in() as usize - before;
+        if matches!(status, Status::BufError) || out.len() == out.capacity() {
+            out.reserve(out.capacity().max(64 * 1024));
+        }
+    }
+    let mut b_pos = 0usize;
+    loop {
+        let before = c.total_in() as usize;
+        let status = c
+            .compress_vec(&body[b_pos..], &mut out, FlushCompress::Finish)
+            .expect("deflate: compress_vec failed");
+        b_pos += c.total_in() as usize - before;
+        match status {
+            Status::StreamEnd => return out,
+            Status::Ok | Status::BufError => out.reserve(out.capacity().max(64 * 1024)),
+        }
+    }
 }
 
 /// Deflate `data` as a raw DEFLATE stream.
