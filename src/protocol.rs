@@ -436,6 +436,13 @@ impl FetchSession {
                         ],
                         Some(&body),
                     )?;
+                    if resp.status != 200 {
+                        return Err(GitError::Protocol(format!(
+                            "http fetch failed: status {} ({})",
+                            resp.status,
+                            String::from_utf8_lossy(&resp.body[..resp.body.len().min(200)])
+                        )));
+                    }
                     let mut cur: &[u8] = &resp.body;
                     let (pack, shallow, unshallow) =
                         read_v2_fetch_response(&mut cur, quiet)?;
@@ -566,7 +573,17 @@ pub fn open_fetch_session(
                     None,
                 )?;
                 let mut cur: &[u8] = &resp.body;
-                if let Ok(Some(l)) = pktline::read(&mut cur) {
+                // Smart HTTP prepends "# service=git-upload-pack\n" followed by a flush (0000).
+                let first_line = pktline::read(&mut cur).ok().flatten();
+                let ver_line = match first_line {
+                    Some(ref l) if l.starts_with(b"# service=") => {
+                        // Drain until flush packet, then read the version line.
+                        while let Ok(Some(_)) = pktline::read(&mut cur) {}
+                        pktline::read(&mut cur).ok().flatten()
+                    }
+                    other => other,
+                };
+                if let Some(l) = ver_line {
                     if String::from_utf8_lossy(&l).trim_end() == "version 2" {
                         // drain remaining caps, then ls-refs for the ad
                         while let Ok(Some(_)) = pktline::read(&mut cur) {}
@@ -1039,16 +1056,32 @@ pub fn read_v2_fetch_response(
     let mut pack = Vec::new();
     let mut shallow = Vec::new();
     let mut unshallow = Vec::new();
+    let mut in_packfile = false;
     while let Some(line) = pktline::read(r)? {
         if line == vec![1u8] {
+            in_packfile = false;
             continue; // section delimiter
+        }
+        if line == vec![2u8] {
+            break; // response-end
         }
         if line.is_empty() {
             continue;
         }
+        if in_packfile {
+            handle_band_packet(&line, &mut pack, quiet)?;
+            continue;
+        }
         let s = String::from_utf8_lossy(&line);
         let t = s.trim_end();
-        if t == "packfile" || t == "acknowledgments" || t == "ready"
+        if let Some(err) = t.strip_prefix("ERR ") {
+            return Err(GitError::Protocol(format!("remote error: {}", err)));
+        }
+        if t == "packfile" {
+            in_packfile = true;
+            continue;
+        }
+        if t == "acknowledgments" || t == "ready"
             || t == "shallow-info" || t == "wanted-refs" || t == "packfile-uris"
             || t.starts_with("ACK ") || t == "NAK"
         {
@@ -1066,8 +1099,6 @@ pub fn read_v2_fetch_response(
             }
             continue;
         }
-        // side-band packet
-        handle_band_packet(&line, &mut pack, quiet)?;
     }
     Ok((pack, shallow, unshallow))
 }

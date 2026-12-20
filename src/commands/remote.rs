@@ -360,13 +360,31 @@ fn clone_remote(
         head_branch.as_deref().unwrap_or("master"),
     )?;
 
-    // wants: every advertised ref tip (+HEAD)
+    // wants: for shallow clones match `git clone --depth N` (default branch /
+    // requested branch only); otherwise every advertised ref tip (+HEAD)
     let mut want_set: HashSet<Oid> = HashSet::new();
-    for (_, oid) in &session.ad.refs {
-        want_set.insert(*oid);
+    if depth.is_some() {
+        let target_ref = head_branch
+            .as_deref()
+            .map(|b| format!("refs/heads/{}", b));
+        if let Some(ref tr) = target_ref {
+            if let Some((_, oid)) = session.ad.refs.iter().find(|(n, _)| n == tr) {
+                want_set.insert(*oid);
+            }
+        }
+        if want_set.is_empty() {
+            if let Some((_, oid)) = session.ad.refs.iter().find(|(n, _)| n == "HEAD") {
+                want_set.insert(*oid);
+            }
+        }
     }
-    for (_, oid) in &session.ad.peeled {
-        want_set.insert(*oid);
+    if want_set.is_empty() {
+        for (_, oid) in &session.ad.refs {
+            want_set.insert(*oid);
+        }
+        for (_, oid) in &session.ad.peeled {
+            want_set.insert(*oid);
+        }
     }
     let wants: Vec<Oid> = want_set.into_iter().collect();
     if wants.is_empty() {
@@ -390,7 +408,7 @@ fn clone_remote(
     let src_refs: Vec<(String, Oid)> = ad
         .refs
         .iter()
-        .filter(|(n, _)| n != "HEAD")
+        .filter(|(n, o)| n != "HEAD" && (depth.is_none() || repo.odb.has(o)))
         .cloned()
         .collect();
     setup_cloned_refs(

@@ -720,6 +720,8 @@ pub fn http_request_auth(
         .collect();
     let body_bytes = resp
         .body_mut()
+        .with_config()
+        .limit(u64::MAX)
         .read_to_vec()
         .map_err(|e| GitError::Protocol(format!("http read body: {e}")))?;
     Ok(HttpResponse { status, headers: hdrs, body: body_bytes })
