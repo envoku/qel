@@ -5,6 +5,20 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-21
+
+### Fixed
+
+- Smart HTTP protocol v2 negotiation: skip `# service=...` + flush pkt-line
+  prefix before checking `version 2` so HTTPS clones actually negotiate v2
+  instead of falling back to v0 and failing with `bad pack header`.
+- Checked HTTP `status == 200` on v2 fetch POST and added `in_packfile`
+  section tracking in `read_v2_fetch_response` (handling `0002` and `ERR `).
+- Removed `ureq`'s default 10 MiB HTTP response body limit via
+  `.with_config().limit(u64::MAX)`.
+- Shallow `clone --depth N` now fetches only the default/requested branch tip
+  and skips dangling refs.
+
 ## [0.4.1] - 2026-12-20
 
 ### Added
