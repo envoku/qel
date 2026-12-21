@@ -5,6 +5,14 @@ All notable changes to qel are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-21
+
+### Performance
+
+- Local `clone` now hardlinks (or copies across filesystems) existing packfiles
+  and loose objects directly when the source repository has no alternates,
+  avoiding full inflate/re-deltify overhead.
+
 ## [0.4.2] - 2026-12-21
 
 ### Fixed
