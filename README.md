@@ -1,5 +1,7 @@
 # qel
 
+English | [简体中文](README.zh-CN.md)
+
 A self-contained, pure-Rust Git implementation covering the core client,
 object store, index, packfiles and delta chains, wire protocols v0 **and v2**,
 and native SSH/HTTPS transports. The only external crates are byte-level and
@@ -185,6 +187,7 @@ Validated against Git 2.43.0:
 
 ## Documentation
 
+- [docs/README.md](docs/README.md) — documentation index ([简体中文](docs/zh-CN/README.md))
 - [docs/COMMANDS.md](docs/COMMANDS.md) — full command reference with
   options and compatibility notes
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map and internals
