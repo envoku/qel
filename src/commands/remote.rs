@@ -209,20 +209,29 @@ fn clone_local(
     let head_oid = src_repo.head_oid()?.flatten_oid();
     let repo = init_target(dst, bare, branch.as_deref().or(head_branch.as_deref()).unwrap_or("master"))?;
 
-    // copy all reachable objects
-    let tips: Vec<Oid> = refs.iter().map(|(_, o)| *o).collect();
-    let objects = revwalk::reachable_objects(&src_repo, &tips)?;
-    let mut pack_objs = Vec::new();
-    for oid in &objects {
-        let obj = src_repo.odb.read(oid)?;
-        pack_objs.push(crate::pack::PackObj {
-            oid: *oid,
-            ty: obj.0,
-            data: obj.1.clone(),
-        });
-    }
-    if !pack_objs.is_empty() {
-        repo.odb.store_pack(&pack_objs)?;
+    // Fast path (matching `git clone` local): hardlink (or copy across filesystems)
+    // existing packfiles and loose objects directly instead of inflating and
+    // re-deltifying every reachable object.
+    let src_obj_dir = src_repo.odb.primary_dir();
+    let has_alternates = src_obj_dir.join("info").join("alternates").is_file();
+    if !has_alternates && !refs.is_empty() {
+        copy_or_link_objects(src_obj_dir, repo.odb.primary_dir())?;
+        repo.odb.reset_pack_cache();
+    } else {
+        let tips: Vec<Oid> = refs.iter().map(|(_, o)| *o).collect();
+        let objects = revwalk::reachable_objects(&src_repo, &tips)?;
+        let mut pack_objs = Vec::new();
+        for oid in &objects {
+            let obj = src_repo.odb.read(oid)?;
+            pack_objs.push(crate::pack::PackObj {
+                oid: *oid,
+                ty: obj.0,
+                data: obj.1.clone(),
+            });
+        }
+        if !pack_objs.is_empty() {
+            repo.odb.store_pack(&pack_objs)?;
+        }
     }
     if !quiet {
         eprintln!("done.");
@@ -231,6 +240,49 @@ fn clone_local(
     setup_cloned_refs(&repo, &refs, &src_repo, bare, origin, head_oid, head_branch, branch)?;
     configure_remote(&repo, src, origin, bare)?;
     Ok(0)
+}
+
+fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
+    if std::fs::hard_link(src, dst).is_err() {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn copy_or_link_objects(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> Result<()> {
+    let src_pack = src_dir.join("pack");
+    if src_pack.is_dir() {
+        let dst_pack = dst_dir.join("pack");
+        std::fs::create_dir_all(&dst_pack)?;
+        for entry in std::fs::read_dir(&src_pack)? {
+            let e = entry?;
+            let path = e.path();
+            if path.is_file() {
+                link_or_copy(&path, &dst_pack.join(e.file_name()))?;
+            }
+        }
+    }
+    for entry in std::fs::read_dir(src_dir)? {
+        let e = entry?;
+        let name = e.file_name();
+        let s = name.to_string_lossy();
+        if s.len() != 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) || !e.path().is_dir() {
+            continue;
+        }
+        let dst_sub = dst_dir.join(&name);
+        std::fs::create_dir_all(&dst_sub)?;
+        for f in std::fs::read_dir(e.path())? {
+            let f = f?;
+            let p = f.path();
+            if p.is_file() {
+                link_or_copy(&p, &dst_sub.join(f.file_name()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 trait FlattenOid {
