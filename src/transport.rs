@@ -754,6 +754,44 @@ fn strip_userinfo(url: &str) -> (String, Option<(String, Option<String>)>) {
 /// request as-is; on 401 fills credentials via configured helpers and
 /// retries once, approving/rejecting accordingly. `local` is the repo's
 /// config path (None outside a repository).
+/// Collect `http.extraheader` and matching `http.<url-prefix>.extraheader`
+/// headers from config (including CLI `-c` overrides).
+fn collect_http_extraheaders(local: Option<&std::path::Path>, url: &str) -> Vec<(String, String)> {
+    let cfg = crate::config::ConfigSet::load(local);
+    let mut keys: Vec<String> = Vec::new();
+    for prefix in [url, url.split('?').next().unwrap_or(url)] {
+        let mut cur = prefix;
+        loop {
+            keys.push(format!("http.{}.extraheader", cur));
+            if let Some(pos) = cur.rfind('/') {
+                if pos > 8 {
+                    let with_slash = &cur[..=pos];
+                    keys.push(format!("http.{}.extraheader", with_slash));
+                    cur = &cur[..pos];
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    keys.push("http.extraheader".to_string());
+    let mut out = Vec::new();
+    let mut seen_names = Vec::new();
+    for k in keys {
+        if let Some(val) = cfg.get(&k) {
+            if let Some((name, v)) = val.split_once(':') {
+                let n = name.trim().to_string();
+                let nl = n.to_lowercase();
+                if !seen_names.contains(&nl) {
+                    seen_names.push(nl);
+                    out.push((n, v.trim().to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn http_authed(
     local: Option<&std::path::Path>,
     method: &str,
@@ -761,7 +799,21 @@ pub fn http_authed(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Result<HttpResponse> {
+    let extra = collect_http_extraheaders(local, url);
+    let has_auth_header = extra
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        || headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+    let mut merged_headers: Vec<(&str, &str)> = headers.to_vec();
+    for (k, v) in &extra {
+        merged_headers.push((k.as_str(), v.as_str()));
+    }
     let (clean, url_user) = strip_userinfo(url);
+    if has_auth_header && url_user.is_none() {
+        return http_request_auth(method, &clean, &merged_headers, body, None);
+    }
     let mut cred = crate::credential::Credential::for_url(url);
     if let Some((u, p)) = url_user {
         cred.username = Some(u);
@@ -781,7 +833,7 @@ pub fn http_authed(
         .username
         .as_deref()
         .zip(cred.password.as_deref());
-    let resp = http_request_auth(method, &clean, headers, body, auth)?;
+    let resp = http_request_auth(method, &clean, &merged_headers, body, auth)?;
     if resp.status != 401 {
         if filled && auth.is_some() {
             crate::credential::approve_for(local, &cred);
@@ -802,7 +854,7 @@ pub fn http_authed(
         .as_deref()
         .zip(cred.password.as_deref())
         .ok_or_else(|| GitError::Protocol("credential helper gave no password".into()))?;
-    let resp2 = http_request_auth(method, &clean, headers, body, Some(auth2))?;
+    let resp2 = http_request_auth(method, &clean, &merged_headers, body, Some(auth2))?;
     if resp2.status == 401 {
         crate::credential::reject_for(local, &cred);
     } else {

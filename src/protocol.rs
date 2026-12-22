@@ -663,6 +663,12 @@ pub fn store_received_pack(
     pack_bytes: &[u8],
     quiet: bool,
 ) -> Result<usize> {
+    if !quiet && pack_bytes.len() >= 1024 * 1024 {
+        eprintln!(
+            "received {:.1} MiB, resolving objects...",
+            pack_bytes.len() as f64 / (1024.0 * 1024.0)
+        );
+    }
     let resolve = |oid: &Oid| repo.odb.read_opt(oid).ok().flatten();
     let objects = resolve_pack(pack_bytes, &resolve)?;
     if !quiet {

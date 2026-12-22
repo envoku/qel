@@ -241,10 +241,9 @@ impl Index {
     }
 
     pub fn insert_sorted(&mut self, entry: IndexEntry) {
-        let key = (entry.path.clone(), entry.stage);
         let pos = self
             .entries
-            .binary_search_by(|e| (e.path.clone(), e.stage).cmp(&key))
+            .binary_search_by(|e| (e.path.as_str(), e.stage).cmp(&(entry.path.as_str(), entry.stage)))
             .unwrap_or_else(|i| i);
         self.entries.insert(pos, entry);
     }

@@ -308,46 +308,68 @@ fn cmd_add(args: &[String]) -> Result<i32> {
         worktree::scan_worktree(&repo, &ignore, force)?
     };
     let mut added: Vec<String> = Vec::new();
-    for rel in &work_files {
+    // Build O(1) lookup map so staging tens of thousands of files is O(N log N)
+    // instead of O(N^2) Vec::retain + Vec::insert per file.
+    let mut existing_map: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(index.entries.len());
+    for (idx, e) in index.entries.iter().enumerate() {
+        if e.stage == 0 {
+            existing_map.insert(e.path.clone(), idx);
+        }
+    }
+    let mut pending_new: Vec<IndexEntry> = Vec::new();
+    let total_files = work_files.len();
+    for (fi, rel) in work_files.iter().enumerate() {
+        if total_files >= 2000 && fi > 0 && fi % 2000 == 0 {
+            eprint!("\rstaging {}/{} files...", fi, total_files);
+        }
         if !path_match(rel, &specs) {
             continue;
         }
         let fs = work.join(rel);
         let meta = std::fs::symlink_metadata(&fs)?;
         // skip unchanged
-        let existing = index.find(rel, 0);
-        if let Some(e) = existing {
-            if stat_matches_for(e, &meta) {
+        let ex_idx = existing_map.get(rel).copied();
+        if let Some(idx) = ex_idx {
+            if stat_matches_for(&index.entries[idx], &meta) {
                 continue;
             }
         }
         let (oid, entry) = worktree::hash_and_stage(&repo, rel)?;
-        if let Some(e) = existing {
+        if let Some(idx) = ex_idx {
+            let e = &index.entries[idx];
             if e.oid == oid && e.mode == entry.mode && !e.assume_valid {
-                // content same -> refresh stat info only
-                index.upsert(entry);
+                // content same -> refresh stat info in place
+                index.entries[idx] = entry;
                 continue;
             }
         }
         if dry {
             println!("add '{}'", rel);
+        } else if let Some(idx) = ex_idx {
+            index.entries[idx] = entry;
         } else {
-            index.upsert(entry);
+            pending_new.push(entry);
         }
         added.push(rel.clone());
     }
-    // remove deleted tracked files under specs (git add = -A at pathspec)
+    if total_files >= 2000 {
+        eprintln!("\rstaging {}/{} files... done.", total_files, total_files);
+    }
+    if !pending_new.is_empty() {
+        index.entries.extend(pending_new);
+        index.sort();
+    }
+    // remove deleted tracked files under specs in a single O(N) pass
     if !update || all {
-        let tracked: Vec<String> = index
-            .entries
-            .iter()
-            .map(|e| e.path.clone())
-            .collect();
-        for p in tracked {
-            if path_match(&p, &specs) && !work.join(&p).exists() && std::fs::symlink_metadata(work.join(&p)).is_err() {
-                index.remove_path(&p);
+        index.entries.retain(|e| {
+            if path_match(&e.path, &specs) {
+                let p = work.join(&e.path);
+                p.exists() || std::fs::symlink_metadata(&p).is_ok()
+            } else {
+                true
             }
-        }
+        });
     }
     if update {
         // -u: only tracked paths; refresh stat for modified too
@@ -4993,6 +5015,7 @@ fn cmd_gc(args: &[String]) -> Result<i32> {
     let objects = revwalk::reachable_objects(&repo, &tips)?;
     let mut objects: Vec<Oid> = objects.into_iter().collect();
     objects.sort();
+    eprintln!("packing {} objects...", objects.len());
     let new_pack = if aggressive {
         repo.odb.store_pack_fresh(&objects)?
     } else {

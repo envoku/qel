@@ -233,26 +233,55 @@ pub fn split_dashdash(args: &[String]) -> (Vec<String>, Vec<String>) {
 /// Match a repo-relative path against a pathspec list (empty = all).
 /// Supports: ".", literal file, dir prefix, trailing "/" dirs, and
 /// simple glob via leading "*"/trailing "*".
+fn strip_exclude_prefix(s: &str) -> (bool, &str) {
+    if let Some(rest) = s.strip_prefix(":!") {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix(":^") {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix(":(exclude)") {
+        (true, rest)
+    } else {
+        (false, s)
+    }
+}
+
+fn single_path_match(path: &str, raw: &str) -> bool {
+    let s = raw.trim_start_matches("./").trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return true;
+    }
+    if path == s || path.starts_with(&format!("{}/", s)) {
+        return true;
+    }
+    if s.contains('*') {
+        let pat = glob::Glob::new(s);
+        if pat.matches(path) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn path_match(path: &str, specs: &[String]) -> bool {
     if specs.is_empty() {
         return true;
     }
-    for s in specs {
-        let s = s.trim_start_matches("./").trim_end_matches('/');
-        if s.is_empty() || s == "." {
-            return true;
-        }
-        if path == s || path.starts_with(&format!("{}/", s)) {
-            return true;
-        }
-        if s.contains('*') {
-            let pat = glob::Glob::new(s);
-            if pat.matches(path) {
-                return true;
+    let mut has_include = false;
+    let mut included = false;
+    for raw in specs {
+        let (is_excl, s) = strip_exclude_prefix(raw);
+        if is_excl {
+            if single_path_match(path, s) {
+                return false;
+            }
+        } else {
+            has_include = true;
+            if !included && single_path_match(path, s) {
+                included = true;
             }
         }
     }
-    false
+    if has_include { included } else { true }
 }
 
 mod glob {
@@ -302,7 +331,15 @@ mod glob {
 /// Expand CLI path args to repo-relative paths.
 pub fn rel_paths(repo: &Repo, args: &[String]) -> Result<Vec<String>> {
     args.iter()
-        .map(|a| crate::worktree::rel_path(repo, a))
+        .map(|a| {
+            let (is_excl, rest) = strip_exclude_prefix(a);
+            if is_excl {
+                let rel = crate::worktree::rel_path(repo, rest)?;
+                Ok(format!(":!{}", rel))
+            } else {
+                crate::worktree::rel_path(repo, a)
+            }
+        })
         .collect()
 }
 
