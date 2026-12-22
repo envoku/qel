@@ -87,6 +87,9 @@ pub fn dispatch(args: &[String]) -> Result<i32> {
     if cmd == "install-skill" {
         return cmd_install_skill(cmd_args);
     }
+    if cmd == "self-update" || cmd == "update" {
+        return cmd_self_update(cmd_args);
+    }
     if REMOTE_CMDS.contains(&cmd.as_str()) {
         return remote::run(cmd, cmd_args);
     }
@@ -207,6 +210,250 @@ fn cmd_install_skill(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn current_target_triple() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
+        (os, arch) => Err(GitError::InvalidInput(format!(
+            "unsupported platform for self-update: {}-{}",
+            os, arch
+        ))),
+    }
+}
+
+fn extract_json_tag(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let idx = text.find("\"tag_name\"")?;
+    let after = &text[idx + "\"tag_name\"".len()..];
+    let colon = after.find(':')?;
+    let val = after[colon + 1..].trim_start();
+    let rest = val.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let s = tag.strip_prefix('v').unwrap_or(tag);
+    let mut it = s.split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.parse().ok()?;
+    let patch_str = it.next().unwrap_or("0");
+    let patch = patch_str.split('-').next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    crate::util::to_hex(&h.finalize())
+}
+
+fn cmd_self_update(args: &[String]) -> Result<i32> {
+    let mut check_only = false;
+    let mut force = false;
+    let mut want_version: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check_only = true,
+            "--force" => force = true,
+            "--version" => {
+                i += 1;
+                want_version = args.get(i).cloned();
+            }
+            s if s.starts_with("--version=") => {
+                want_version = Some(s["--version=".len()..].to_string());
+            }
+            "--help" | "-h" => {
+                println!("usage: qel self-update [--check] [--force] [--version <tag>]");
+                return Ok(0);
+            }
+            other => {
+                return Err(GitError::InvalidInput(format!(
+                    "unknown option '{}' for self-update",
+                    other
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let current = env!("CARGO_PKG_VERSION");
+    let current_tag = format!("v{}", current);
+    let target = current_target_triple()?;
+
+    let is_explicit = want_version.is_some();
+    let tag = match want_version {
+        Some(v) if v.starts_with('v') => v,
+        Some(v) => format!("v{}", v),
+        None => {
+            let api_url = "https://api.github.com/repos/envoku/qel/releases/latest";
+            let resp = crate::transport::http_request(
+                "GET",
+                api_url,
+                &[
+                    ("Accept", "application/vnd.github+json"),
+                    ("User-Agent", "qel-self-update"),
+                ],
+                None,
+            )?;
+            if resp.status != 200 {
+                return Err(GitError::Protocol(format!(
+                    "failed to check latest release (HTTP {})",
+                    resp.status
+                )));
+            }
+            extract_json_tag(&resp.body).ok_or_else(|| {
+                GitError::Protocol("could not parse tag_name from release API".into())
+            })?
+        }
+    };
+
+    let already_newer_or_eq = if !is_explicit {
+        match (parse_semver(current), parse_semver(&tag)) {
+            (Some(c), Some(t)) => c >= t,
+            _ => tag == current_tag,
+        }
+    } else {
+        tag == current_tag
+    };
+    if already_newer_or_eq && !force {
+        if tag == current_tag {
+            println!("qel is already up to date ({})", current_tag);
+        } else {
+            println!("qel is already up to date ({}; latest release: {})", current_tag, tag);
+        }
+        return Ok(0);
+    }
+    if check_only {
+        println!("Update available: {} -> {}", current_tag, tag);
+        return Ok(0);
+    }
+
+    let is_windows = std::env::consts::OS == "windows";
+    let ext = if is_windows { "zip" } else { "tar.gz" };
+    let archive = format!("qel-{}-{}.{}", tag, target, ext);
+    let base_url = format!(
+        "https://github.com/envoku/qel/releases/download/{}",
+        tag
+    );
+
+    eprintln!("Downloading {} ...", archive);
+    let arch_resp = crate::transport::http_request(
+        "GET",
+        &format!("{}/{}", base_url, archive),
+        &[("User-Agent", "qel-self-update")],
+        None,
+    )?;
+    if arch_resp.status != 200 {
+        return Err(GitError::Protocol(format!(
+            "failed to download {} (HTTP {})",
+            archive, arch_resp.status
+        )));
+    }
+    let sums_resp = crate::transport::http_request(
+        "GET",
+        &format!("{}/SHA256SUMS.txt", base_url),
+        &[("User-Agent", "qel-self-update")],
+        None,
+    )?;
+    if sums_resp.status != 200 {
+        return Err(GitError::Protocol(format!(
+            "failed to download SHA256SUMS.txt (HTTP {})",
+            sums_resp.status
+        )));
+    }
+
+    let sums_text = String::from_utf8_lossy(&sums_resp.body);
+    let expected = sums_text
+        .lines()
+        .find_map(|line| {
+            let mut it = line.split_whitespace();
+            let sum = it.next()?;
+            let name = it.next()?;
+            if name == archive {
+                Some(sum.to_lowercase())
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            GitError::Protocol(format!("checksum entry not found for {}", archive))
+        })?;
+    let actual = sha256_hex(&arch_resp.body);
+    if actual != expected {
+        return Err(GitError::Protocol(format!(
+            "SHA256 mismatch for {}: expected {}, got {}",
+            archive, expected, actual
+        )));
+    }
+    eprintln!("SHA256 verified.");
+
+    let tmp_dir = std::env::temp_dir().join(format!("qel-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)?;
+    let archive_path = tmp_dir.join(&archive);
+    std::fs::write(&archive_path, &arch_resp.body)?;
+
+    let extract_status = if is_windows {
+        std::process::Command::new("pwsh")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Expand-Archive -Force '{}' '{}'",
+                    archive_path.display(),
+                    tmp_dir.display()
+                ),
+            ])
+            .status()?
+    } else {
+        std::process::Command::new("tar")
+            .args([
+                "-C",
+                &tmp_dir.to_string_lossy(),
+                "-xzf",
+                &archive_path.to_string_lossy(),
+            ])
+            .status()?
+    };
+    if !extract_status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(GitError::InvalidInput("failed to extract release archive".into()));
+    }
+
+    let bin_name = if is_windows { "qel.exe" } else { "qel" };
+    let new_bin = tmp_dir
+        .join(format!("qel-{}-{}", tag, target))
+        .join(bin_name);
+    let exe_path = std::env::current_exe()?;
+    let exe_dir = exe_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let staged = exe_dir.join(format!(".qel-update-{}.tmp", std::process::id()));
+
+    if let Err(e) = std::fs::copy(&new_bin, &staged) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(GitError::InvalidInput(format!(
+            "cannot write to {} ({}); try running with sudo",
+            exe_dir.display(),
+            e
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&staged, &exe_path)?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    println!("Updated qel: {} -> {} ({})", current_tag, tag, exe_path.display());
+    Ok(0)
+}
+
 fn print_usage() {
     let cmds: Vec<&str> = LOCAL_CMDS
         .iter()
@@ -214,7 +461,7 @@ fn print_usage() {
         .copied()
         .collect();
     println!("usage: qel [-C <path>] <command> [<args>]\n");
-    println!("commands: {} install-skill", cmds.join(" "));
+    println!("commands: {} install-skill self-update", cmds.join(" "));
 }
 
 pub fn get_repo() -> Result<Repo> {
