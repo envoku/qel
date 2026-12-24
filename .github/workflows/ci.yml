@@ -52,3 +52,6 @@ jobs:
           mkdir -p /tmp/rd && cd /tmp/rd && $QEL init -q .
           $QEL index-pack /tmp/g.pack
           git verify-pack /tmp/g.idx
+
+      - name: Interop — reference lock contention
+        run: bash .github/tests/ref-locking.sh "$PWD/target/release/qel"

@@ -2607,9 +2607,8 @@ fn cmd_symbolic_ref(args: &[String]) -> Result<i32> {
     let repo = get_repo()?;
     let plain: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
     let name = plain.first().map(|s| s.as_str()).unwrap_or("HEAD");
-    let path = repo.git_dir.join(name);
     if args.iter().any(|a| a == "-d" || a == "--delete") {
-        let _ = std::fs::remove_file(&path);
+        refs::delete_symbolic_ref(&repo, name)?;
         return Ok(0);
     }
     if plain.len() <= 1 {
@@ -2624,6 +2623,7 @@ fn cmd_symbolic_ref(args: &[String]) -> Result<i32> {
                 }
             }
         } else {
+            let path = refs::symbolic_ref_path(&repo, name);
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             match text.trim().strip_prefix("ref: ") {
                 Some(t) => println!("{}", t),
@@ -2642,10 +2642,7 @@ fn cmd_symbolic_ref(args: &[String]) -> Result<i32> {
     if name == "HEAD" {
         refs::set_head_symbolic(&repo, target, "")?;
     } else {
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        std::fs::write(&path, format!("ref: {}\n", target))?;
+        refs::write_symbolic_ref(&repo, name, target)?;
     }
     Ok(0)
 }

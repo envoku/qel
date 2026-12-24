@@ -306,6 +306,9 @@ impl Repo {
         };
         for e in rd.flatten() {
             let p = e.path();
+            if e.file_name().to_string_lossy().ends_with(".lock") {
+                continue;
+            }
             if p.is_dir() {
                 self.scan_loose_refs(root, &p, prefix, out)?;
             } else {
